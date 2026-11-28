@@ -160,6 +160,63 @@ def test_real_file_indexing_resume_and_caption_changes_invalidate_text_only(tmp_
     assert search_image(again, encoder, row["path"], modality="image")[0]["score"] == pytest.approx(1)
 
 
+def card_text(**extra):
+    return {
+        "card_id": "official:example:001", "source_key": "example",
+        "source_url": "https://example.org/checklist.pdf", "source_locator": "page 3 line 17",
+        "source_sha256": "a" * 64, "access_scope": "public_reference",
+        "text": "2025–26 Topps Chrome Basketball, Rookie #001, Holo.", "season_start": 2025,
+        **extra,
+    }
+
+
+def test_exact_card_text_persists_and_is_searchable_without_an_image(tmp_path):
+    encoder = ToyEncoder()
+    row = card_text()
+    index, report = build_asset_index([], encoder, tmp_path / "cache", "published-v31", card_texts=[row])
+    assert report["status"] == "ready" and report["image_vectors"] == 0 and report["text_vectors"] == 1
+    assert encoder.images_seen == 0
+    index.save(tmp_path / "index")
+    loaded = VectorIndex.load(tmp_path / "index", expected_model=SPEC)
+    hit, = search_text(loaded, encoder, "Holo", modality="text", filters={"season_start": 2025})
+    assert hit["card_id"] == row["card_id"] and hit["source_locator"] == "page 3 line 17"
+    assert hit["source_sha256"] == "a" * 64 and hit["knowledge_version"] == "published-v31"
+    assert hit["record_kind"] == "exact_card_text" and hit["content_sha256"] != hit["source_sha256"]
+    assert "path" not in hit and "image_url" not in hit
+
+
+@pytest.mark.parametrize("change", [
+    {"card_id": ""}, {"source_key": ""}, {"source_locator": " "}, {"source_sha256": None},
+    {"text": " "}, {"access_scope": "private"}, {"visibility": "private"},
+])
+def test_card_text_requires_exact_identity_provenance_and_public_scope(tmp_path, change):
+    index, report = build_asset_index(
+        [], ToyEncoder(), tmp_path / "cache", "v1", card_texts=[card_text(**change)],
+    )
+    assert report["status"] == "partial" and report["failed_assets"] == 1
+    assert not index.records
+
+
+def test_card_text_revision_reuses_identical_content_and_refreshes_source_provenance(tmp_path):
+    encoder = ToyEncoder()
+    initial, _ = build_asset_index([], encoder, tmp_path, "v1", card_texts=[card_text()])
+    next_index, report = build_asset_index(
+        [], encoder, tmp_path, "v2",
+        card_texts=[card_text(source_sha256="b" * 64, source_locator="page 4 line 1")],
+    )
+    old, new = initial.records[0], next_index.records[0]
+    assert report["cache_hits"] == 1 and encoder.texts_seen == 1
+    assert old["vector_id"] == new["vector_id"]
+    assert new["source_sha256"] == "b" * 64 and new["source_locator"] == "page 4 line 1"
+
+
+def test_reader_rejects_exact_card_text_when_provenance_anchor_is_removed():
+    row = record("card-text", modality="text", side="unknown", record_kind="exact_card_text",
+                 card_id="official:example:001", source_key="example", text="Holo", source_locator="")
+    with pytest.raises(ValueError, match="source_locator"):
+        VectorIndex(SPEC, [row], [[0, 1, 0]], "v1")
+
+
 def test_query_helpers_default_to_image_candidates_instead_of_mixing_modalities(tmp_path):
     row = asset(tmp_path)
     encoder = ToyEncoder()

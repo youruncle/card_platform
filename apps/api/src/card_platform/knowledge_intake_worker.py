@@ -1,5 +1,5 @@
 """Cloud-catalog work planning and audited candidate export; never a local KB."""
-from collections import deque
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 import gzip
 from hashlib import sha256
@@ -10,16 +10,113 @@ import re
 from card_platform.knowledge_intake_sources import content_hash
 
 
-def plan_targets(products, artifact_root, *, limit=300, years=(2023, 2024, 2025)):
+_STRATA = ('base', 'parallel', 'numbered', 'variation', 'autograph', 'memorabilia',
+           'multi_subject', 'other')
+
+
+def _product_scope(products, product_ids, sections_by_product):
+    if (not product_ids or isinstance(product_ids, str)
+            or not all(isinstance(key, str) and key for key in product_ids)
+            or len(set(product_ids)) != len(product_ids)):
+        raise ValueError('exact_product_selectors_required')
+    matches = {key: [] for key in product_ids}
+    for product in products:
+        artifact = (product.get('attributes') or {}).get('official_artifact') or {}
+        selectors = {str(product.get('id', '')), artifact.get('source_key')}
+        for key in selectors.intersection(matches):
+            matches[key].append(product)
+    if any(len(found) != 1 for found in matches.values()):
+        raise ValueError('unknown_or_ambiguous_product_selector')
+    selected = [(key, found[0]) for key, found in sorted(matches.items())]
+    if len({str(row.get('id')) for _, row in selected}) != len(selected):
+        raise ValueError('duplicate_product_selectors')
+    if sections_by_product is not None and (
+            not sections_by_product or set(sections_by_product) != set(matches)):
+        raise ValueError('exact_section_scope_required_for_each_selected_product')
+    sections = {}
+    for key, names in (sections_by_product or {}).items():
+        if (not isinstance(names, (list, tuple)) or not names
+                or not all(isinstance(name, str) and name.strip() for name in names)
+                or len(set(names)) != len(names)):
+            raise ValueError('exact_section_names_required')
+        sections[key] = sorted(names)
+    return selected, sections
+
+
+def _official_subjects(row):
+    explicit = row.get('subjects')
+    if explicit is None:
+        # Panini's ATHLETE cells retain slash-separated names in display order.
+        raw_parts = (part.strip() for part in row['player'].split('/'))
+        explicit = list(raw_parts)
+    if (not isinstance(explicit, (list, tuple))
+            or not explicit
+            or not all(isinstance(name, str) and name.strip() for name in explicit)
+            or len({name.strip().casefold() for name in explicit}) != len(explicit)):
+        raise ValueError('invalid_official_subjects')
+    return [name.strip() for name in explicit]
+
+
+def _stratum(identity):
+    section = str(identity.get('section') or '').casefold()
+    if identity.get('source_variant_label') or re.search(r'\bvariation\b', section):
+        return 'variation'
+    if len(identity['subjects']) > 1:
+        return 'multi_subject'
+    if re.search(r'\b(?:memorabilia|jerseys?|patch(?:es)?|relics?)\b', section):
+        return 'memorabilia'
+    if re.search(r'\b(?:autographs?|signatures?|autographed)\b', section):
+        return 'autograph'
+    if identity.get('serial_total') is not None:
+        return 'numbered'
+    base = r'base(?: cards?| set| rated rookies?)?'
+    if re.fullmatch(base, section) and not identity.get('parallel_name'):
+        return 'base'
+    if (identity.get('parallel_name') or re.match(base + r'\b', section)
+            or re.search(r'\b(?:holo|refractors?|prizms)\b', section)):
+        return 'parallel'
+    return 'other'
+
+
+def _variant_label(identity):
+    return identity.get('source_variant_label') or identity.get('parallel_name')
+
+
+def _take_round_robin(buckets, limit):
+    selected = []
+    while buckets and len(selected) < limit:
+        bucket = buckets.popleft()
+        selected.append(bucket.popleft())
+        if bucket:
+            buckets.append(bucket)
+    return selected
+
+
+def plan_targets(products, artifact_root, *, limit=300, years=(2023, 2024, 2025),
+                 product_ids=None, selection=None, sections_by_product=None):
     if not 1 <= limit <= 5000:
         raise ValueError('pilot_limit_must_be_between_1_and_5000')
+    if selection not in (None, 'stratified'):
+        raise ValueError('unknown_target_selection')
+    stratified = selection == 'stratified'
+    if stratified:
+        selected_products, section_scope = _product_scope(products, product_ids, sections_by_product)
+    else:
+        if product_ids is not None or sections_by_product is not None:
+            raise ValueError('exact_product_scope_requires_stratified_selection')
+        selected_products = [(None, product) for product in sorted(products, key=lambda p: (
+            -(p.get('attributes', {}).get('season_start') or 0), p['canonical_name']))]
+        section_scope = {}
     root = Path(artifact_root).resolve()
-    buckets, records, missing, product_count = deque(), 0, 0, 0
-    for product in sorted(products, key=lambda p: (
-            -(p.get('attributes', {}).get('season_start') or 0), p['canonical_name'])):
+    buckets = deque()
+    records = scoped_records = missing = product_count = 0
+    stratum_counts = {name: {'eligible': 0, 'selected': 0} for name in _STRATA}
+    for product_key, product in selected_products:
         attrs = product.get('attributes', {})
         artifact = attrs.get('official_artifact')
         if not artifact or attrs.get('season_start') not in years:
+            if stratified:
+                raise ValueError('selected_product_missing_official_artifact_or_outside_years')
             continue
         product_count += 1
         path = (root / artifact['path']).resolve()
@@ -38,11 +135,23 @@ def plan_targets(products, artifact_root, *, limit=300, years=(2023, 2024, 2025)
             if (verification.get('status') == 'verified'
                     and verification.get('scope') != 'official_section'):
                 known.setdefault(verification.get('card_id'), set()).add(ref.get('side'))
-        selected, seen = [], set()
-        entities.sort(key=lambda e: (
-            bool(e['attributes'].get('parallel')), bool(e['attributes'].get('serial_total')),
-            bool(e['attributes'].get('insert')), str(e['attributes'].get('card_number')),
-            str(e['attributes'].get('player'))))
+        selected, seen = [], {}
+        by_stratum = defaultdict(lambda: defaultdict(deque))
+        sections = set(section_scope.get(product_key, ()))
+        if sections - {e['attributes'].get('section') for e in entities}:
+            raise ValueError('selected_section_absent_from_official_artifact')
+        if sections:
+            entities = [e for e in entities if e['attributes'].get('section') in sections]
+        scoped_records += len(entities)
+        if stratified:
+            if len({entity['id'] for entity in entities}) != len(entities):
+                raise ValueError('duplicate_official_card_id')
+            entities.sort(key=lambda entity: entity['id'])
+        else:
+            entities.sort(key=lambda e: (
+                bool(e['attributes'].get('parallel')), bool(e['attributes'].get('serial_total')),
+                bool(e['attributes'].get('insert')), str(e['attributes'].get('card_number')),
+                str(e['attributes'].get('player'))))
         for entity in entities:
             row = entity['attributes']
             sides = [side for side in ['front', 'back'] if side not in known.get(entity['id'], set())]
@@ -55,32 +164,62 @@ def plan_targets(products, artifact_root, *, limit=300, years=(2023, 2024, 2025)
                 'serial_total': 'serial_total', 'sport': 'sport',
             }.items()}
             identity.update(section=row.get('section'), source_key=artifact['source_key'])
-            key = content_hash(identity)
+            if stratified:
+                identity['subjects'] = _official_subjects(row)
+                if row.get('source_variant_label'):
+                    identity['source_variant_label'] = row['source_variant_label']
+            key = content_hash(
+                {name: value for name, value in identity.items() if name != 'serial_total'}
+                if stratified else identity
+            )
             if key in seen:
+                if stratified and seen[key] != entity['id']:
+                    raise ValueError('ambiguous_official_card_identity')
                 continue
-            seen.add(key)
+            seen[key] = entity['id']
             missing += 1
-            if len(selected) < limit:
-                selected.append(dict(target_hash=key, card_id=entity['id'], identity=identity,
-                                     missing_sides=sides, product_title=product['canonical_name'],
-                                     official_evidence={
-                                         **{k: row.get(k) for k in ['source_url', 'source_checksum',
-                                                                   'source_locator']},
-                                         'artifact': artifact,
-                                         'artifact_path': str(path),
-                                     }))
+            if not stratified and len(selected) == limit:
+                continue
+            target = dict(target_hash=key, card_id=entity['id'], identity=identity,
+                          missing_sides=sides, product_title=product['canonical_name'],
+                          official_evidence={
+                              **{k: row.get(k) for k in ['source_url', 'source_checksum', 'source_locator']},
+                              'artifact': artifact,
+                              'artifact_path': str(path),
+                          })
+            if stratified:
+                stratum = _stratum(identity)
+                stratum_counts[stratum]['eligible'] += 1
+                section_bucket = by_stratum[stratum][str(identity['section'] or '')]
+                if len(section_bucket) < limit:
+                    section_bucket.append({**target, 'stratum': stratum, 'product_key': product_key})
+            else:
+                selected.append(target)
+        if stratified:
+            stratum_buckets = deque()
+            for stratum in _STRATA:
+                section_buckets = by_stratum.get(stratum)
+                if section_buckets:
+                    spread = _take_round_robin(
+                        deque(section_buckets[section] for section in sorted(section_buckets)), limit
+                    )
+                    stratum_buckets.append(deque(spread))
+            selected = _take_round_robin(stratum_buckets, limit)
         if selected:
             buckets.append(deque(selected))
-    targets = []
-    while buckets and len(targets) < limit:
-        bucket = buckets.popleft()
-        targets.append(bucket.popleft())
-        if bucket:
-            buckets.append(bucket)
-    return dict(targets=targets, product_count=product_count, catalog_records=records,
-                missing_version_targets=missing, selected_targets=len(targets),
-                selection_policy='product_round_robin_then_unnumbered_before_numbered',
-                year_basis='season_start', years=list(years))
+    targets = _take_round_robin(buckets, limit)
+    summary = dict(targets=targets, product_count=product_count, catalog_records=records,
+                   missing_version_targets=missing, selected_targets=len(targets),
+                   selection_policy='product_round_robin_then_unnumbered_before_numbered',
+                   year_basis='season_start', years=list(years))
+    if stratified:
+        for target in targets:
+            stratum_counts[target['stratum']]['selected'] += 1
+        summary.update(selection_policy='product_stratum_section_round_robin',
+                       product_ids=[key for key, _ in selected_products],
+                       sections_by_product=section_scope, scoped_catalog_records=scoped_records,
+                       stratum_counts=stratum_counts)
+    return summary
 
 
 def checked_file(root, reference):
@@ -113,7 +252,7 @@ def validate_review(candidate, review, root):
     if not all(isinstance(evidence.get(k), str) and evidence[k].strip() for k in
                ['player_name', 'card_number', 'product_name', 'season_start']):
         raise ValueError('review_requires_visible_identity_evidence')
-    fields = ['insert_name', 'parallel_name', 'serial_total']
+    fields = ['insert_name', 'parallel_name', 'serial_total', 'source_variant_label']
     section = re.sub(r'[^a-z0-9]', '', str(target['identity'].get('section') or '').casefold())
     if section and section not in {'base', 'baseset', 'basecards', 'basecard'}:
         fields.append('section')
@@ -121,6 +260,9 @@ def validate_review(candidate, review, root):
         if target['identity'].get(field) not in (None, ''):
             if not isinstance(evidence.get(field), str) or not evidence[field].strip():
                 raise ValueError('review_requires_visible_version_evidence:' + field)
+    if label := target['identity'].get('source_variant_label'):
+        if evidence['source_variant_label'].strip().casefold() == label.strip().casefold():
+            raise ValueError('review_requires_visible_version_evidence:source_variant_label')
     total = target['identity'].get('serial_total')
     if total is not None:
         serials = [(int(a), int(b)) for a, b in
@@ -209,7 +351,7 @@ def export_assets(candidates, root, output):
                 source_key=identity['source_key'], title=target['product_title'],
                 publisher=identity['brand_name'], season_start=identity['season_start'],
                 season_end=identity['season_end'], player=identity['player_name'],
-                card_number=identity['card_number'], variant=identity['parallel_name'],
+                card_number=identity['card_number'], variant=_variant_label(identity),
                 side=decision['side'], image_type='verified_card_scan',
                 caption=f"{target['product_title']}; {identity['player_name']} #{identity['card_number']}; "
                         f"{decision['side']}; {decision['observations']}",
@@ -259,7 +401,7 @@ def verify_unpaired_export(asset, official_row):
     validate_review(candidate, review, root)
     if (review['decision'] != 'accepted' or target['card_id'] != asset['identity_verification']['card_id']
             or target['identity']['source_key'] != asset['source_key']
-            or target['identity'].get('parallel_name') != asset.get('variant')
+            or _variant_label(target['identity']) != asset.get('variant')
             or asset['source_url'] != payload['source_url']
             or not any(image['sha256'] == asset['sha256'] and image['url'] == asset['image_url']
                        and decision['side'] == asset['side'] and decision['decision'] == 'accepted'
@@ -273,6 +415,11 @@ def verify_unpaired_export(asset, official_row):
                         'serial_total': 'serial_total', 'section': 'section'}.items():
         if target['identity'].get(name) != official_row.get(field):
             raise ValueError('public_image_identity_disagrees_with_official_row')
+    identity = target['identity']
+    if (('source_variant_label' in identity
+         and identity['source_variant_label'] != official_row.get('source_variant_label'))
+            or ('subjects' in identity and identity['subjects'] != _official_subjects(official_row))):
+        raise ValueError('public_image_identity_disagrees_with_official_row')
     wrapper = json.loads(Path(asset['source_artifact_path']).read_bytes())
     if (wrapper.get('contract') != 'intake-public-image-source-v1'
             or wrapper.get('page_url') != payload['source_url']

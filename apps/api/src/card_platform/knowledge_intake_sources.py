@@ -39,8 +39,12 @@ def search_rows(payload):
             if 'ID' in value and 'Title' in value:
                 rows.append(value)
             else:
-                counts.extend(v for k, v in value.items()
-                              if k in {'Total', 'TotalCount', 'PageIndex'} and v is not None)
+                for key in ('Total', 'TotalCount'):
+                    count = value.get(key)
+                    if type(count) is int:
+                        counts.append(count)
+                    elif isinstance(count, str) and len(count) <= 10 and count.isascii() and count.isdecimal():
+                        counts.append(int(count))
                 for child in value.values():
                     if isinstance(child, (dict, list)):
                         visit(child)
@@ -48,7 +52,7 @@ def search_rows(payload):
             for child in value:
                 visit(child)
     visit(payload)
-    if not rows and not counts:
+    if not rows and (not counts or any(count != 0 for count in counts)):
         raise ValueError('search_response_unconfirmed_empty_shell')
     return list({str(row['ID']): row for row in rows}.values())
 
@@ -59,7 +63,7 @@ def _product_words(identity):
         if word.casefold() not in {'topps', 'panini', 'upper', 'deck', 'basketball'}))
 
 
-def source_queries(identity):
+def source_queries(identity, *, exact=False):
     player = str(identity.get('player_name') or '').strip()
     number = str(identity.get('card_number') or '').strip()
     product = ' '.join(_product_words(identity))
@@ -68,10 +72,19 @@ def source_queries(identity):
     if not product:
         # Standalone source probes may lack product scope; real catalog tasks have it.
         return [f'{player} {number}']
-    return list(dict.fromkeys(' '.join(str(part) for part in parts if part) for parts in [
+    plans = [
         [player, identity.get('season_start'), product, identity.get('insert_name'), number],
         [player, product, identity.get('insert_name'), number],
-    ]))
+    ]
+    start, end = identity.get('season_start'), identity.get('season_end')
+    if exact and type(start) is int and type(end) is int:
+        season = f'{start}-{end % 100:02d}' if end != start else str(start)
+        section = re.sub(r'^base(?:\s+rated rookies)?\b', '',
+                         str(identity.get('section') or ''), flags=re.I).strip()
+        variant = (identity.get('source_variant_label') or identity.get('parallel_name')
+                   or section or identity.get('insert_name'))
+        plans.insert(0, [player, season, product, variant, number])
+    return list(dict.fromkeys(' '.join(str(part) for part in parts if part) for parts in plans))
 
 
 def rank_rows(rows, identity):
@@ -107,7 +120,7 @@ def allowed_url(url, kind):
 
 class CardHobbyImageSource:
     def __init__(self, output, *, client=None, delay=1.5, pages=1, max_items=2,
-                 max_images=4, max_bytes=12 * 1024 * 1024):
+                 max_images=4, max_bytes=12 * 1024 * 1024, exact_search=False):
         if (delay < 0 or not 1 <= pages <= 3 or not 1 <= max_items <= 10
                 or not 1 <= max_images <= 8 or max_bytes <= 0):
             raise ValueError('invalid_acquisition_limits')
@@ -117,6 +130,7 @@ class CardHobbyImageSource:
         self.owned_client = client is None
         self.delay, self.pages = delay, pages
         self.max_items, self.max_images, self.max_bytes = max_items, max_images, max_bytes
+        self.exact_search = exact_search
         self.last_request = 0.0
         self.request_count = 0
 
@@ -166,7 +180,7 @@ class CardHobbyImageSource:
         initial_requests = self.request_count
         result = dict(status='no_results', attempts=[], candidates=[])
         rows, row_sources, exhausted = [], {}, set()
-        for query, page in [(q, page) for q in source_queries(identity)
+        for query, page in [(q, page) for q in source_queries(identity, exact=self.exact_search)
                             for page in range(1, self.pages + 1)]:
             if query in exhausted:
                 continue

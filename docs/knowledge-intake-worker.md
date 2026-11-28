@@ -49,3 +49,12 @@ sudo python3 /home/ubuntu/card-platform/runtime-migration-data/knowledge-intake-
 任务captured只表示取得候选，no_results只表示执行的有界查询无结果，blocked/error分别保留原始诊断。候选pending_review/accepted/rejected与任务状态独立。报告中的published_images只统计本worker直接发布的数量，本版始终为0；外部发布后需用正式知识版本回读证明，不能据此字段判断外部发布状态。
 
 首版仅接卡淘公开来源，官方清单用于冻结身份。未内置OCR/大模型审核、图站全量爬取、常驻服务、管理界面或自动知识发布。运行实测与剩余范围见`specs/009-official-checklist-knowledge/intake-worker-verification.md`。
+
+## 分阶段云端试点（V2）
+
+按 009 的第一实施批次执行。使用独立、限资源容器，挂载云端正式资料为只读，另挂该批专属的可写暂存目录。批次 ID 以 `knowledge-auto-intake-` 开头。暂存路径为正式资料目录下的 `<batch-id>/batch`，生产 API 容器与应用配置沿用当前运行版本。
+
+1. 用 `preview` 和准确的 `--product-id`、`--section`、`--cutoff`、`--owner` 预览冻结范围。用 `--manufacturer-source`、`--specialist-source` 和 `--dealer-source` 指定试点文档入口。直连文档适配器只接所支持的产品入口，无自动重定向跟随。
+2. 用相同参数执行 `init --data-root <批次专属容器目录>`。首次建立分阶段队列时应用 `0098_knowledge_intake_steps.sql`。冻结步骤、请求预算、基线 revision 和清单哈希写入 PostgreSQL 与批次文件。相同范围可以重复初始化，变更后的基线和范围须显式复核。
+3. `collect-documents --max-tasks 2` 尝试厂商和专业资料站。 `collect-specimens --max-tasks N` 有界采集公开实卡。 `report --details` 从账本回读各阶段、请求、候选及退避状态。候选保持待审核，HTTP 成功和无结果的有界查询分别记录。
+4. 已取得可用恢复条件时，用 `recover --step-key <步骤> --actor <操作人> --reason <原因> --request-id <唯一请求号>` 重新入队。原始尝试和失败原因仍可查。未执行的复核、编码、封版与发布继续留在分阶段账本。

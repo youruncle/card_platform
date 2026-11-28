@@ -363,7 +363,7 @@ async def publish(root: Path, *, apply: bool = False) -> dict:
     from card_platform.knowledge import normalize_knowledge_text
     from card_platform.knowledge_batch import apply_manifest
     from card_platform.knowledge_manifest import validate_manifest
-    from card_platform.knowledge_repository import KnowledgeRepository
+    from card_platform.knowledge_repository import KnowledgeConflictError, KnowledgeRepository
 
     root = root.resolve()
     bundle = json.loads((root / "release/bundle.json").read_text())
@@ -420,9 +420,19 @@ async def publish(root: Path, *, apply: bool = False) -> dict:
                 (w["id"], request_id),
             )
             if row := await duplicate.fetchone():
-                if apply:
+                current_id = w["published_version_id"]
+                is_current = row["id"] == current_id
+                if apply and is_current:
                     await mark_published(c, w["id"], row["id"])
-                return {"status": "already_published", "version": row["version_number"], "content_id": content_id}
+                return {
+                    "status": "already_published" if is_current else "previously_published",
+                    "version": row["version_number"],
+                    "version_id": str(row["id"]),
+                    "is_current": is_current,
+                    "current_version": w["published_version"],
+                    "current_version_id": str(current_id) if current_id else None,
+                    "content_id": content_id,
+                }
             previous = await c.execute("SELECT snapshot,checksum FROM knowledge_version WHERE id=%s", (w["published_version_id"],))
             previous = await previous.fetchone()
             validate_cloud_baseline(bundle, previous["checksum"], current_revision=w["revision"])
@@ -494,16 +504,22 @@ async def publish(root: Path, *, apply: bool = False) -> dict:
                     return preserve_unaffected_snapshot(snapshot, current, changed_ids)
 
             repo = ScopedPublicationRepository()
-            w = await repo.workspace(c)
-            version = await repo.publish(c, w, actor, w["revision"],
-                "2023–2025 season-start basketball knowledge; official checklist facts and attributed specialist evidence, reviewed image samples and learned-vector batch. Whole-set coverage unknown.",
-                request_id, official_source_keys=keys, official_artifacts=list(refs.values()))
+            # Each applied manifest advances the revision once. Leave the final
+            # row lock and revision check to publish so legacy editors can finish
+            # their entity-first writes. A competing revision rolls back this transaction.
+            expected_revision = bundle["expected_previous_revision"] + len(manifests)
+            try:
+                version = await repo.publish(c, w, actor, expected_revision,
+                    "2023–2025 season-start basketball knowledge; official checklist facts and attributed specialist evidence, reviewed image samples and learned-vector batch. Whole-set coverage unknown.",
+                    request_id, official_source_keys=keys, official_artifacts=list(refs.values()))
+            except KnowledgeConflictError as error:
+                raise ValueError(str(error)) from error
             published = {str(e["id"]): e for e in version["snapshot"]["entities"]}
             preserved = [e for e in snapshot["entities"] if str(e["id"]) not in changed_ids]
             if any(published.get(str(e["id"])) != e for e in preserved):
                 raise RuntimeError("Publication altered a protected prior fact; transaction rolled back")
             await mark_published(c, w["id"], version["id"])
-            result.update(status="published", version=version["version_number"],
+            result.update(status="published", version=version["version_number"], version_id=str(version["id"]),
                           retired_cards=len(retired_ids), entity_count=len(version["snapshot"]["entities"]),
                           preserved_published_entities=len(preserved),
                           checksum=version["checksum"])

@@ -89,8 +89,24 @@ def _validate_record(record: dict[str, Any]) -> None:
     if source_url.scheme not in {"http", "https"} or not source_url.netloc:
         raise ValueError("valid source URL required")
     checksum = record.get("source_sha256", "")
-    if len(checksum) != 64 or any(c not in "0123456789abcdef" for c in checksum):
+    if not isinstance(checksum, str) or len(checksum) != 64 or any(c not in "0123456789abcdef" for c in checksum):
         raise ValueError("valid source SHA256 required")
+    if record.get("record_kind") == "exact_card_text":
+        for key in ("card_id", "source_key", "source_locator", "text"):
+            value = record.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"exact card text requires {key}")
+        asset_id = f"exact-card-text:{record['card_id']}"
+        if (record["card_id"] != record["card_id"].strip()
+                or record["asset_id"] != asset_id or record["vector_id"] != f"{asset_id}:text"):
+            raise ValueError("invalid exact card text identity")
+        if (record["modality"] != "text" or record["side"] != "unknown"
+                or scope != "public_reference" or record.get("visibility", scope) != scope):
+            raise ValueError("exact card text requires public text scope")
+        if source_url.username or source_url.password:
+            raise ValueError("exact card text requires a public source URL")
+        if record.get("content_sha256") != hashlib.sha256(record["text"].encode()).hexdigest():
+            raise ValueError("exact card text content checksum mismatch")
 
 
 class VectorIndex:
@@ -213,8 +229,10 @@ def asset_text(asset: dict[str, Any]) -> str:
 
 
 def build_asset_index(assets: Sequence[dict[str, Any]], encoder: JointEncoder,
-                      cache_dir: str | Path, knowledge_version: str, *, batch_size: int = 8
+                      cache_dir: str | Path, knowledge_version: str, *, batch_size: int = 8,
+                      card_texts: Sequence[dict[str, Any]] = (),
                       ) -> tuple[VectorIndex, dict[str, Any]]:
+    """Embed approved media and exact-card text within one knowledge generation."""
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
     started = time.monotonic()
@@ -228,6 +246,8 @@ def build_asset_index(assets: Sequence[dict[str, Any]], encoder: JointEncoder,
         "cache_hits": 0, "skipped_assets": 0, "failed_assets": 0,
         "failed_embeddings": 0, "failures": [], "model": asdict(encoder.spec),
     }
+    if card_texts:
+        report["card_texts_seen"] = len(card_texts)
 
     def fail(asset_id: str, reason: str, *, modality: str | None = None) -> None:
         report["failed_embeddings" if modality else "failed_assets"] += 1
@@ -266,6 +286,20 @@ def build_asset_index(assets: Sequence[dict[str, Any]], encoder: JointEncoder,
                 fail(batch[0][0]["asset_id"], "encoder_failed", modality=modality)
         pending[modality] = []
 
+    def enqueue(record: dict[str, Any], value: str) -> None:
+        modality = record["modality"]
+        cache_path = cache / f"{modality}-{record['content_sha256']}.npy"
+        if cache_path.is_file():
+            try:
+                append(record, np.load(cache_path, allow_pickle=False))
+                report["cache_hits"] += 1
+                return
+            except (ValueError, OSError):
+                pass  # Re-encode corrupt/invalid cache entries.
+        pending[modality].append((record, value, cache_path))
+        if len(pending[modality]) >= batch_size:
+            flush(modality)
+
     seen: set[str] = set()
     for asset in assets:
         asset_id = str(asset.get("asset_id") or "")
@@ -299,20 +333,33 @@ def build_asset_index(assets: Sequence[dict[str, Any]], encoder: JointEncoder,
         for modality, value in (("image", str(path)), ("text", asset_text(asset))):
             content_hash = (asset["sha256"] if modality == "image"
                             else hashlib.sha256(value.encode()).hexdigest())
-            cache_path = cache / f"{modality}-{content_hash}.npy"
             record = {**base, "vector_id": f"{asset_id}:{modality}", "modality": modality,
                       "content_sha256": content_hash,
                       **({"text": value} if modality == "text" else {})}
-            if cache_path.is_file():
-                try:
-                    append(record, np.load(cache_path, allow_pickle=False))
-                    report["cache_hits"] += 1
-                    continue
-                except (ValueError, OSError):
-                    pass  # Re-encode corrupt/invalid cache entries.
-            pending[modality].append((record, value, cache_path))
-            if len(pending[modality]) >= batch_size:
-                flush(modality)
+            enqueue(record, value)
+    for document in card_texts:
+        asset_id = f"exact-card-text:{document.get('card_id') or ''}"
+        value = document.get("text")
+        metadata = ("card_id", "source_key", "source_url", "source_locator", "source_sha256",
+                    "access_scope", "visibility", "season_start", "season_end", "product_id",
+                    "product", "manufacturer", "sport", "section", "card_number", "parallel",
+                    "source_variant_label")
+        record = {
+            **{key: document[key] for key in metadata if key in document},
+            "asset_id": asset_id, "vector_id": f"{asset_id}:text", "modality": "text",
+            "record_kind": "exact_card_text", "side": "unknown", "text": value,
+            "content_sha256": hashlib.sha256(value.encode()).hexdigest() if isinstance(value, str) else None,
+        }
+        try:
+            _validate_record(record)
+        except ValueError as error:
+            fail(asset_id, str(error))
+            continue
+        if asset_id in seen:
+            fail(asset_id, "duplicate_asset_id")
+            continue
+        seen.add(asset_id)
+        enqueue(record, value)
     flush("image")
     flush("text")
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)

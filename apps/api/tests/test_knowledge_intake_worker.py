@@ -14,13 +14,15 @@ def module(name):
     return importlib.import_module('card_platform.knowledge_intake_' + name)
 
 
-def product(tmp_path, key, players):
+def product(tmp_path, key, players, *, row_overrides=()):
     entities = [dict(id=f'{key}:{i}', entity_type='card', attributes=dict(
         brand='Topps', product='Topps Chrome', season_start=2025, season_end=2026,
         player=player, card_number=str(i), insert=None, section='BASE CARDS',
         source_key=key, source_url='https://www.topps.com/checklist.pdf',
         source_locator=f'page 1 line {i}', source_checksum='a' * 64,
     )) for i, player in enumerate(players, 1)]
+    for index, overrides in enumerate(row_overrides):
+        entities[index]['attributes'].update(overrides)
     raw = gzip.compress(json.dumps(entities).encode())
     (tmp_path / f'{key}.gz').write_bytes(raw)
     return dict(id=key, canonical_name=key, entity_type='product', attributes=dict(
@@ -63,6 +65,87 @@ def test_bad_artifact_hash_stops_planning(tmp_path):
     (tmp_path / 'a.gz').write_bytes(b'changed')
     with pytest.raises(ValueError, match='checksum'):
         module('worker').plan_targets([a], tmp_path, limit=1)
+
+
+def test_stratified_plan_fails_for_inexact_product_or_unlisted_section(tmp_path):
+    a = product(tmp_path, 'a', ['Alpha'])
+    a['id'] = 'product-a'
+    worker = module('worker')
+    with pytest.raises(ValueError, match='product_selector'):
+        worker.plan_targets([a], tmp_path, product_ids=['product'], selection='stratified')
+    with pytest.raises(ValueError, match='section'):
+        worker.plan_targets([a], tmp_path, product_ids=['product-a'], selection='stratified',
+                            sections_by_product={'product-a': ['BASE CARD']})
+
+
+def test_stratified_plan_uses_exact_hobby_sections_and_product_selector(tmp_path):
+    a = product(tmp_path, 'a', ['Alpha', 'Beta'], row_overrides=[
+        dict(section='BASE CARDS HOLO'), dict(section='BASE CARDS FAST BREAK HOLO'),
+    ])
+    a['id'] = 'product-a'
+    b = product(tmp_path, 'b', ['Gamma'])
+    sections = {'product-a': ['BASE CARDS HOLO']}
+    plan = module('worker').plan_targets([b, a], tmp_path, product_ids=['product-a'],
+                                         selection='stratified', sections_by_product=sections)
+    assert plan['product_count'] == 1 and plan['catalog_records'] == 2
+    assert plan['scoped_catalog_records'] == 1
+    assert plan['sections_by_product'] == sections
+    assert [target['card_id'] for target in plan['targets']] == ['a:1']
+    assert [target['product_key'] for target in plan['targets']] == ['product-a']
+    assert plan['stratum_counts']['parallel'] == {'eligible': 1, 'selected': 1}
+
+
+def test_stratified_plan_keeps_distinct_variants_at_the_same_printed_number(tmp_path):
+    a = product(tmp_path, 'a', ['Alpha', 'Alpha', 'Alpha'], row_overrides=[
+        dict(card_number='RR-001'),
+        dict(card_number='RR-001', source_variant_label='Photo Variation'),
+        dict(card_number='RR-001', parallel='Gold'),
+    ])
+    plan = module('worker').plan_targets([a], tmp_path, product_ids=['a'],
+                                         selection='stratified')
+    assert len({t['target_hash'] for t in plan['targets']}) == 3
+    assert {t['card_id'] for t in plan['targets']} == {'a:1', 'a:2', 'a:3'}
+    assert {t['identity']['card_number'] for t in plan['targets']} == {'RR-001'}
+    assert plan['stratum_counts']['variation'] == {'eligible': 1, 'selected': 1}
+
+
+def test_stratified_plan_keeps_both_subjects_on_one_official_card(tmp_path):
+    a = product(tmp_path, 'a', ['Ausar Thompson/Amen Thompson'], row_overrides=[
+        dict(card_number='RDS-T', section='ROOKIE DUAL SIGNATURES GOLD', serial_total=10),
+    ])
+    plan = module('worker').plan_targets([a], tmp_path, product_ids=['a'], selection='stratified')
+    assert plan['stratum_counts']['multi_subject'] == {'eligible': 1, 'selected': 1}
+    target, = plan['targets']
+    assert target['identity']['subjects'] == ['Ausar Thompson', 'Amen Thompson']
+    assert target['identity']['player_name'] == 'Ausar Thompson/Amen Thompson'
+
+
+def test_stratified_target_key_survives_updated_locator_and_print_run(tmp_path):
+    worker = module('worker')
+    versions = []
+    for serial_total, checksum in [(10, 'a'), (25, 'b')]:
+        a = product(tmp_path, 'a', ['Alpha'], row_overrides=[
+            dict(section='BASE CARDS GOLD', serial_total=serial_total, source_checksum=checksum * 64),
+        ])
+        versions.append(worker.plan_targets([a], tmp_path, product_ids=['a'],
+                                            selection='stratified')['targets'][0])
+    old, new = versions
+    assert old['target_hash'] == new['target_hash']
+    assert old['identity']['serial_total'] == 10 and new['identity']['serial_total'] == 25
+    assert old['official_evidence']['source_checksum'] != new['official_evidence']['source_checksum']
+
+
+def test_stratified_plan_spreads_a_bounded_sample_across_available_types(tmp_path):
+    a = product(tmp_path, 'a', ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'], row_overrides=[
+        {}, {}, dict(section='BASE CARDS HOLO'),
+        dict(section='BASE CARDS BLUE', serial_total=49),
+        dict(section='RATED ROOKIES SIGNATURES'),
+    ])
+    plan = module('worker').plan_targets([a], tmp_path, product_ids=['a'],
+                                         selection='stratified', limit=4)
+    assert plan['stratum_counts']['base'] == {'eligible': 2, 'selected': 1}
+    assert {t['stratum'] for t in plan['targets']} == {'base', 'parallel', 'numbered', 'autograph'}
+    assert plan['stratum_counts']['memorabilia'] == {'eligible': 0, 'selected': 0}
 
 
 def test_empty_shell_is_an_error_not_no_results():
@@ -186,9 +269,14 @@ def test_later_image_failure_keeps_acquired_front_and_retryable_state(tmp_path):
     assert candidate['status'] == 'pending_review'
 
 
-def reviewed_candidate(tmp_path):
-    p = product(tmp_path, 'a', ['Alpha'])
-    target = module('worker').plan_targets([p], tmp_path, limit=1)['targets'][0]
+def reviewed_candidate(tmp_path, *, source_variant_label=None):
+    options = {}
+    rows = []
+    if source_variant_label:
+        rows.append(dict(source_variant_label=source_variant_label))
+        options.update(product_ids=['a'], selection='stratified')
+    p = product(tmp_path, 'a', ['Alpha'], row_overrides=rows)
+    target = module('worker').plan_targets([p], tmp_path, limit=1, **options)['targets'][0]
     html = '''<h1 class="newcontitle">Alpha Chrome #1</h1>
       <a href="/market/bidrecords/123"><span id="bidcount">3</span></a>
       <div id="layer-photos-demo"><img src="https://images.cardhobby.com/front.jpg">
@@ -253,6 +341,7 @@ def test_review_cannot_silently_rebind_to_other_player(tmp_path):
 
 @pytest.mark.parametrize('field,value', [('insert_name', 'Inspirational'),
                                        ('parallel_name', 'Gold'), ('serial_total', 10),
+                                       ('source_variant_label', 'Photo Variation'),
                                        ('section', 'Caitlin Clark WNBA Green Holo')])
 def test_explicit_version_requires_its_own_visible_evidence(tmp_path, field, value):
     candidate, _ = reviewed_candidate(tmp_path)
@@ -284,6 +373,24 @@ def test_unpaired_export_retains_exact_card_binding_without_inventing_pair(tmp_p
     assert all(r['player'] == 'Alpha' and r['card_number'] == '1' for r in refs)
     assert all(r['pair_id'] is None for r in refs)
     assert attached['entities'][0]['attributes']['knowledge_media_summary']['paired_cards'] == 0
+
+
+def test_photo_variant_export_preserves_the_exact_label_and_rechecks_the_official_row(tmp_path):
+    worker = module('worker')
+    candidate, _ = reviewed_candidate(tmp_path, source_variant_label='Photo Variation')
+    evidence = candidate['review']['identity_evidence']
+    evidence['source_variant_label'] = 'Photo Variation'
+    with pytest.raises(ValueError, match='version_evidence'):
+        worker.validate_review(candidate, candidate['review'], tmp_path)
+    evidence['source_variant_label'] = 'Front shows a blue jersey and a two-hand dunk, unique to the alternate photo'
+    worker.export_assets([candidate], tmp_path, tmp_path / 'export')
+    asset = json.loads((tmp_path / 'export/assets.jsonl').read_text().splitlines()[0])
+    assert asset['variant'] == 'Photo Variation'
+    official_row = json.loads(gzip.decompress((tmp_path / 'a.gz').read_bytes()))[0]['attributes']
+    assert worker.verify_unpaired_export(asset, official_row)['card_id'] == 'a:1'
+    altered_row = {**official_row, 'source_variant_label': 'Another Variation'}
+    with pytest.raises(ValueError, match='disagrees_with_official_row'):
+        worker.verify_unpaired_export(asset, altered_row)
 
 
 def test_single_reviewed_front_can_be_exported_while_back_is_rejected(tmp_path):
