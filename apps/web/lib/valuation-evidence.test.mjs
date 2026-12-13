@@ -36,3 +36,35 @@ test("a missing used ID never falls back to all market candidates", () => {
     true,
   );
 });
+
+test("mixed accepted evidence keeps shadow rows in first-seen order", () => {
+  const embeddedIds = ["embedded-a", "shared"];
+  const usedIds = ["shared", "explicit-b"];
+  const shadowUsedIds = ["explicit-b", "shadow-c"];
+  const rows = [
+    { id: "rejected-a" },
+    { id: "shadow-c" },
+    { id: "explicit-b" },
+    { id: "shared" },
+    { id: "embedded-a" },
+  ];
+
+  const accepted = acceptedEvidenceComparableIds(
+    embeddedIds,
+    usedIds,
+    shadowUsedIds,
+  );
+
+  assert.deepEqual([...accepted], [
+    "embedded-a",
+    "shared",
+    "explicit-b",
+    "shadow-c",
+  ]);
+  assert.deepEqual(selectUsedComparableRows(rows, [...accepted]), [
+    rows[4],
+    rows[3],
+    rows[2],
+    rows[1],
+  ]);
+});
