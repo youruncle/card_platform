@@ -604,13 +604,31 @@ class PurchaseCostService:
                    for reason in row["reasons"]]
                 + [reason for order in orders for reason in order_errors(order)]
             ))
+            reason = (
+                "已读取产品相关购买记录，但图片核验未能确认同款；原成本未修改"
+                if visual_summary.get('issues') else
+                ("最接近的购买记录尚未通过同款核验：" + "；".join(blockers[:3]) + "。原成本未修改")
+                if blockers else
+                "未能从购买记录中识别出对应卡片，本次未填写成本" if found else
+                "已自动搜索购买记录，未找到这张卡的卡淘购入成本"
+            )
+            if not visual_summary.get('issues') and len(preview["candidates"]) == 1:
+                candidate = preview["candidates"][0]
+                if (
+                    candidate["recalled"]
+                    and not candidate["automatic"]
+                    and not candidate["conflicts"]
+                    and candidate["missing"] == ["平行完整名称"]
+                    and "限编分子与总数一致" in candidate["reasons"]
+                    and candidate["bundle_index"] == 0
+                    and candidate["shipping_basis"] == "order"
+                ):
+                    reason = (
+                        "购买记录标题中的完整流水号相符，但缺少完整的平行版本名称。"
+                        "请核对实卡与版本。原成本未修改。"
+                    )
             return dict(status="unmatched" if found else "not_found", candidates=[], rejected=[],
-                        verification_issues=visual_summary.get('issues', []),
-                        reason=("已读取产品相关购买记录，但图片核验未能确认同款；原成本未修改")
-                        if visual_summary.get('issues') else
-                        ("最接近的购买记录尚未通过同款核验：" + "；".join(blockers[:3]) + "。原成本未修改") if blockers else
-                        "未能从购买记录中识别出对应卡片，本次未填写成本" if found else
-                        "已自动搜索购买记录，未找到这张卡的卡淘购入成本")
+                        verification_issues=visual_summary.get('issues', []), reason=reason)
 
     async def store_bundle_observation(self, conn, owner_id, card, order, line, decision):
         """Persist trusted server-side image observations, never client-supplied prices."""

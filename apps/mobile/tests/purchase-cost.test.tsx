@@ -6,6 +6,32 @@ import {fetchPurchaseCost} from '../src/purchaseCostApi';
 import {PurchaseCostPanel, CardHobbyAccount} from '../src/PurchaseCost.tsx';
 afterEach(cleanup);
 const mock = (fn: (...args:any[])=>any) => ({request:vi.fn(fn)}) as unknown as MobileApi;
+
+it.each([false, true])('shows the final title hint without confirmation (fallback: %s)', async fallback => {
+ const hint = '购买记录标题中的完整流水号相符，但缺少完整的平行版本名称。请核对实卡与版本。原成本未修改。';
+ const initialReason = '首次搜索未确认';
+ const changed = vi.fn();
+ let submissions = 0;
+ const api = mock(async path => {
+  if (path.endsWith('/search-plan')) {
+   return {status:'ready', keywords:['first'], fallback_keywords:fallback ? ['fallback'] : []};
+  }
+  if (path.endsWith('/search')) return {orders:[], complete:true};
+  if (path.endsWith('/search-result')) {
+   return {status:'unmatched', candidates:[], rejected:[],
+    reason:++submissions === 1 && fallback ? initialReason : hint};
+  }
+  return null;
+ });
+ render(<PurchaseCostPanel api={api} itemId="one" onChanged={changed}/>);
+ fireEvent.click(screen.getByText('获取卡淘成本'));
+ await screen.findByText(hint);
+ expect(submissions).toBe(fallback ? 2 : 1);
+ expect(screen.queryByText(initialReason)).toBeNull();
+ expect(screen.queryByRole('radio')).toBeNull();
+ expect(screen.queryByRole('button',{name:'确认所选商品并录入成本'})).toBeNull();
+ expect(changed).not.toHaveBeenCalled();
+});
 it('queries with refresh and extended timeout', async()=>{
  const api=mock((path)=>Promise.resolve(path.endsWith('search-plan')?{status:'ready',keywords:['card']} : path.endsWith('/search')?{orders:[],complete:true}:{status:'not_found',candidates:[],reason:'未找到'}));
  expect((await fetchPurchaseCost(api,'one')).status).toBe('not_found');

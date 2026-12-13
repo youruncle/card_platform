@@ -55,6 +55,26 @@ function single(result,searchPlan = () => ({item_id:'card1',label:'Test Player 2
  };
  return calls;
 }
+for (const fallback of [false,true]) test(`panel shows the final title hint without confirmation (fallback: ${fallback})`,async()=>{
+ const hint='购买记录标题中的完整流水号相符，但缺少完整的平行版本名称。请核对实卡与版本。原成本未修改。';
+ const initialReason='首次搜索未确认';
+ let submissions=0;
+ bridge(message=>({orders:[{external_order_id: message.keywords[0] === 'fallback' ? '900004' : '900001'}],complete:true}));
+ global.fetch=async url=>{
+  if (String(url).endsWith('/search-plan')) {
+   return response({status:'ready',keywords:['first'],fallback_keywords:fallback?['fallback']:[]});
+  }
+  assert.ok(String(url).endsWith('/search-result'));
+  return response({status:'unmatched',candidates:[],rejected:[],
+   reason:++submissions===1&&fallback?initialReason:hint});
+ };
+ render(React.createElement(PurchaseCostPanel,{itemId:'card1',onClose(){},onRecorded(){assert.fail('must not record');}}));
+ await screen.findByText(hint);
+ assert.equal(submissions,fallback?2:1);
+ assert.equal(screen.queryByText(initialReason),null);
+ assert.equal(screen.queryByRole('radio'),null);
+ assert.equal(screen.queryByRole('button',{name:'确认所选商品并录入成本'}),null);
+});
 test('opening the cost action searches live orders and fills a unique match without upload or confirmation',async()=>{
  const searches=bridge(()=>({orders:[{fixture:'order'}],complete:true}));
  const calls=single({status:'recorded',recorded:candidate,candidates:[candidate],rejected:[],reason:''});let recorded=0;
