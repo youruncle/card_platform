@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, connect
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -112,6 +112,99 @@ def client(tmp_path, monkeypatch):
     with TestClient(app) as client:
         yield client
     get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("case, serial, candidate_count", [
+    ("exact", "26/50", 1),
+    ("denominator", "/50", 1),
+    ("wrong_number", "27/50", 0),
+    ("wrong_total", "26/49", 0),
+    ("image_only", "", 1),
+    ("invalid_amount", "26/50", 0),
+    ("unknown_amount", "26/50", 0),
+    ("mixed", "26/50", 2),
+    ("multiple", "26/50", 2),
+    ("bundle", "26/50 打包 2张", 0),
+    ("estimated_shipping", "26/50", 1),
+    ("incomplete", "26/50", 1),
+    ("image_review_pending", "26/50", 1),
+])
+def test_exact_title_serial_hint_has_no_ledger_authority(client, monkeypatch, case, serial, candidate_count):
+    issues = [{'code': 'multi_photo_pending'}]
+    if case == 'image_review_pending':
+        async def unresolved_review(self, conn, owner_id, item_id, orders, refresh):
+            return {'issues': issues}
+
+        monkeypatch.setattr(PurchaseCostService, 'prepare_visual_inference', unresolved_review)
+    owner = register(client)
+    created = client.post('/v1/portfolio/items', json=dict(
+        owner_id=owner,
+        card=dict(player_name='Fixture Player', brand_name='Topps', product_name='Topps Now',
+                  season_start=2025, season_end=2026, card_number='17', parallel_name='Gold Foil'),
+        serial_number=26, serial_total=50, is_numbered=True,
+    ))
+    assert created.status_code == 201, created.text
+    card = created.json()['id']
+    with connect(os.environ['TEST_DATABASE_URL']) as conn:
+        conn.execute('UPDATE collection_item SET grade_company=%s,grade_value=%s WHERE id=%s',
+                     ('PSA', 9, card))
+
+    title = '2025 Topps Now Fixture Player 金折 折射 {} PSA9'
+    capture = order(shipping='0', title=title.format(serial))
+    if case == 'invalid_amount':
+        capture['displayed_total'] = '9'
+    if case == 'unknown_amount':
+        capture['lines'][0]['unit_price'] = None
+    if case == 'estimated_shipping':
+        capture['shipping_basis'] = 'owner_default'
+    if case in {'image_only', 'denominator'}:
+        capture['lines'][0]['image_urls'] = ['https://images.cardhobby.com/fixture.jpg']
+    captures = [capture]
+    if case in {'mixed', 'multiple'}:
+        captures.append(order(item_id='900004', external_order_id='900003', shipping='0',
+                              title=title.format('/50' if case == 'mixed' else serial)))
+        if case == 'mixed':
+            captures[-1]['lines'][0]['image_urls'] = ['https://images.cardhobby.com/fixture.jpg']
+
+    path = f'/v1/purchase-cost/items/{card}'
+    response = client.post(path + '/search-result', json=dict(orders=captures, complete=case != 'incomplete'))
+    if case == 'unknown_amount':
+        assert response.status_code == 422, response.text
+        assert client.get(path + '/audit').json() is None
+        return
+    assert response.status_code == 200, response.text
+    outcome = response.json()
+    assert outcome['status'] == ('incomplete' if case == 'incomplete' else 'unmatched')
+    assert outcome['candidates'] == []
+    assert 'recorded' not in outcome
+    assert outcome['trace']['identity']['candidates'] == candidate_count
+    hint = '购买记录标题中的完整流水号相符，但缺少完整的平行版本名称。请核对实卡与版本。原成本未修改。'
+    if case == 'exact':
+        assert outcome['reason'] == hint
+        candidate, = preview(client, card)['candidates']
+        assert not candidate['automatic']
+        assert (candidate['currency'], candidate['card_price'], candidate['shipping'],
+                candidate['total_cost']) == ('CNY', '10.00', '0.00', '10.00')
+        selection = {key: candidate[key] for key in ('unit_id', 'evidence_hash')}
+        for refresh in (False, True):
+            assert client.post(path + '/confirm', json={**selection, 'refresh': refresh}).status_code == 409
+        assert client.get(path + '/audit').json() is None
+        assert register(client) != owner
+        assert client.get(path + '/candidates').status_code == 404
+        assert client.post(path + '/confirm', json=selection).status_code == 404
+        assert client.get(path + '/audit').status_code == 404
+    else:
+        assert hint not in outcome['reason']
+        if case == 'image_review_pending':
+            assert outcome['verification_issues'] == issues
+            assert outcome['reason'] == '购买候选的图片核验尚未完整结束，无法确认唯一订单；原成本未修改'
+        if case in {'denominator', 'mixed', 'multiple', 'estimated_shipping'}:
+            assert outcome['reason'] == '最接近的购买记录尚未通过同款核验：平行完整名称。原成本未修改'
+
+    with connect(os.environ['TEST_DATABASE_URL']) as conn:
+        for table in ('card_transaction', 'cardhobby_cost_assignment', 'cardhobby_cost_refresh_history'):
+            assert conn.execute(f'SELECT count(*) FROM {table} WHERE collection_item_id=%s',
+                                (card,)).fetchone() == (0,)
 
 
 def test_sync_idempotency_conservation_confirmation_and_audit(client):

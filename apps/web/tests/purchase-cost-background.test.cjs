@@ -38,6 +38,22 @@ function api(getPlan=()=>plan,resolve=()=>outcome('recorded',{recorded:candidate
 }
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
+for (const fallback of [false,true]) test(`row keeps the final title hint (fallback: ${fallback})`,async()=>{
+  const hint='购买记录标题中的完整流水号相符，但缺少完整的平行版本名称。请核对实卡与版本。原成本未修改。';
+  const searches=bridge(message=>({orders:[{external_order_id: message.keywords[0] === 'fallback' ? '900004' : '900001'}],complete:true}));
+  let submissions=0;
+  api(()=>({...plan,fallback_keywords:fallback?['fallback']:[]}),()=>
+    outcome('unmatched',{reason:++submissions===1&&fallback?'首次搜索未确认':hint}));
+  const hook=renderHook(()=>usePurchaseCostLookup('owner1',()=>assert.fail('must not record')));
+  act(()=>hook.result.current.start('card1'));
+  await waitFor(()=>assert.equal(hook.result.current.lookups.card1.message,hint));
+  const lookup=hook.result.current.lookups.card1;
+  assert.equal(lookup.status,'unmatched');
+  assert.deepEqual(lookup.result.candidates,[]);
+  assert.equal(submissions,fallback?2:1);
+  assert.equal(searches.filter(call=>call.type==='CARD_PLATFORM_COST_SEARCH').length,submissions);
+});
+
 test('starts immediately, deduplicates the same card and preserves the result after a failed refresh',async()=>{
   const pending=deferred();const searches=bridge(()=>pending.promise);const calls=api();let recorded=0;
   const hook=renderHook(()=>usePurchaseCostLookup('owner1',()=>{recorded++;throw new Error('refresh unavailable');}));
