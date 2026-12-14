@@ -164,9 +164,90 @@ async def test_live_keyword_mode_bypasses_archive_but_existing_callers_keep_arch
     account.archive_orders.assert_not_awaited()
     account._read.assert_awaited_once()
     account._read.reset_mock()
-    await account.search(None,owner,['Curry'])
+    archived = await account.search(None,owner,['Curry'])
+    assert archived == {'orders': [], 'complete': True}
     account.archive_orders.assert_awaited_once()
     account._read.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", [
+    "empty", "other_player", "nonempty", "partial", "partial_product", "revoked", "changed",
+])
+async def test_live_card_lookup_only_expands_empty_name_search(mutation_case, tmp_path, mode):
+    import httpx
+    from card_platform.cardhobby_account import CardHobbyAccountService
+    from card_platform.cardhobby_account_crypto import AccountCipher
+    from card_platform.mcp.purchase_cost import PurchaseLookupTools, PurchaseLookupWorker, StartPurchaseLookup
+    from test_cardhobby_account import CREDENTIALS, ORDER, Remote
+
+    tools, principal, ids = mutation_case
+    service = PurchaseCostService()
+    remote = Remote()
+    queried = []
+
+    async def respond(request):
+        word = request.url.params.get("searchTxt")
+        if word:
+            queried.append(word)
+            if mode in {"revoked", "changed"} and len(queried) == len(plan["keywords"]):
+                async with tools.database.connection() as conn:
+                    if mode == "revoked":
+                        await conn.execute("UPDATE chatgpt_connection SET revoked_at=now() WHERE id=%s",
+                                           (principal.connection_id,))
+                    else:
+                        await conn.execute("UPDATE collection_item SET notes='changed' WHERE id=%s", (ids[0],))
+            if mode == "partial" or (mode == "partial_product" and word == product):
+                # A search that runs out of pages is not evidence of zero orders.
+                next_page = request.url.copy_set_param("page", str(len(queried) + 1))
+                remote.orders = f'<a href="{next_page}">下一页</a>'
+            elif mode == "empty" and word == product:
+                # Literal name search missed the hyphenated seller spelling.
+                remote.orders = ORDER.replace(
+                    "Test Player Second Card", f"2023-24 Panini {product} Stephen-Curry 卡号 30 Base")
+            else:
+                remote.orders = ORDER if mode == "nonempty" or word == product else ""
+        return remote.handle(request)
+
+    account = CardHobbyAccountService(AccountCipher(str(tmp_path / "key")),
+                                      lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    async with tools.database.connection() as conn:
+        await conn.execute("UPDATE collection_item SET image_front_url='/uploads/front.jpg' WHERE id=%s",
+                           (ids[0],))
+        await account.login(conn, principal.owner_id, CREDENTIALS)
+        plan = await service.search_plan(conn, principal.owner_id, ids[0], refresh=True)
+        [product] = plan["fallback_keywords"]
+    before = await revision(tools, principal, ids[0])
+    lookup = PurchaseLookupTools(tools.database, tools.operations, service=service, account_factory=lambda: account)
+    job = await lookup.start(principal, StartPurchaseLookup(
+        item_id=ids[0], expected_revision=before, idempotency_key=uuid4()))
+    await PurchaseLookupWorker(lookup).process_one(job["lookup_id"])
+    if mode != "changed":
+        assert await revision(tools, principal, ids[0]) == before
+    if mode in {"revoked", "changed"}:
+        assert queried == plan["keywords"]
+        async with tools.database.connection() as conn:
+            row = await (await conn.execute("SELECT status,error_code FROM chatgpt_purchase_lookup WHERE id=%s",
+                                            (job["lookup_id"],))).fetchone()
+        assert row["error_code"] == ("AUTH_REQUIRED" if mode == "revoked" else "REVISION_CONFLICT")
+        assert row["status"] == ("cancelled" if mode == "revoked" else "failed")
+        return
+    view = await lookup.get(principal, job["lookup_id"])
+    assert view["status"] == "completed" and view["ledger_modified"] is False
+    if mode in {"partial", "partial_product"}:
+        assert (product in queried) == (mode == "partial_product")
+        assert len(queried) == 10
+        assert view["result"]["status"] == "incomplete"
+        return
+    assert queried == plan["keywords"] + ([] if mode == "nonempty" else [product])
+    assert view["result"]["keywords"] == queried
+    if mode == "empty":
+        assert view["result"]["status"] == "matched"
+        [candidate] = view["result"]["candidates"]
+        assert candidate["item_id"] == "900003" and candidate["total_cost"] == "10.03"
+        return
+    # The returned order is for another player. Discovery cannot prove a match.
+    assert view["result"]["status"] == "unmatched"
+    assert view["result"]["candidates"] == []
 
 
 async def test_worker_concurrent_claims_and_revocation_during_search(mutation_case):

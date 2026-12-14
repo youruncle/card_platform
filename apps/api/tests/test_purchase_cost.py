@@ -258,6 +258,62 @@ def test_same_color_different_parallel_technology_never_auto_matches(variant):
     assert result["conflicts"], result
 
 
+@pytest.mark.parametrize("finish", [
+    "Base 三色折射", "三色 折射", "变形虫折射", "蓝折射", "Blue Wave Refractor",
+    "Tri-Color Refractor", "Checkerboard Refractor", "Red White and Blue Refractor",
+    "红色折射", "蓝色折射", "三色 Refractor", "Blue 折射", "Amoeba Refractor",
+    "Dragon Scale Refractor", "Topps Logo Refractor", "蓝马赛克折射",
+])
+def test_plain_refractor_does_not_absorb_named_finish_even_with_source_link(finish):
+    knowledge = KnowledgeResolver({"entities": [
+        {"id": "p", "entity_type": "parallel", "canonical_name": "Refractor",
+         "aliases": ["折射", "银折"]},
+    ]})
+    line = title_line(f"2025 Topps NBA Hoops Test Player {finish}")
+    for notes in ("", line["item_url"]):
+        result = score_match(base_card(parallel_name="Refractor", notes=notes), line, knowledge)
+        assert not result["automatic"], result
+        assert "平行工艺冲突" in result["conflicts"]
+        assert "平行一致" not in result["reasons"]
+
+
+@pytest.mark.parametrize("product,finish", [
+    ("Mosaic", "马赛克折射"), ("Topps Holiday", "雪花折射"),
+])
+def test_product_word_is_not_a_refractor_modifier(product, finish):
+    knowledge = KnowledgeResolver({"entities": [
+        {"id": "p", "entity_type": "parallel", "canonical_name": "Refractor",
+         "aliases": ["折射"]},
+    ]})
+    target = base_card(product_name=product, parallel_name="Refractor")
+    result = score_match(target, title_line(f"2025 Topps {product} Test Player {finish}"), knowledge)
+    assert result["automatic"], result
+    if product == "Mosaic":
+        blue = score_match(target, title_line(f"2025 Topps {product} Test Player 蓝{finish}"), knowledge)
+        assert "平行工艺冲突" in blue["conflicts"]
+
+
+@pytest.mark.parametrize("parallel,finish", [
+    ("Refractor", "Refractor"), ("Refractor", "银折"), ("Refractor", "折射"),
+    ("Refractor", "Refractor Parallel"), ("Refractor", "Silver Refractor"),
+    ("Refractor", "Silver Refractor 折射"), ("Refractor", "Silver Refractor Refractor"),
+    ("Refractor", "掘金 折射"), ("Refractor", "掘金 Refractor"),
+    ("Blue Wave Refractor", "Blue Wave Refractor"),
+    ("Tri-Color Refractor", "三色折射"),
+])
+def test_same_named_and_plain_refractor_still_match(parallel, finish):
+    knowledge = KnowledgeResolver({"entities": [
+        {"id": "p", "entity_type": "parallel", "canonical_name": "Refractor",
+         "aliases": ["折射", "银折"]},
+        {"id": "t", "entity_type": "parallel", "canonical_name": "Tri-Color Refractor",
+         "aliases": ["三色折射"]},
+    ]})
+    result = score_match(base_card(parallel_name=parallel),
+                         title_line(f"2025 Topps NBA Hoops Test Player {finish}"), knowledge)
+    assert result["automatic"], result
+    assert "平行一致" in result["reasons"]
+
+
 def test_published_player_brand_product_insert_and_parallel_aliases_auto_match():
     entities = [
         ("player", "Test Player", ["测试球员"]),

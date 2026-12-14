@@ -138,10 +138,49 @@ def _target_parallel_technologies(value: object) -> set[str]:
     return matches
 
 
+_PLAIN_REFRACTORS = {"refractor", "折射", "银折", "银折射", "silver refractor"}
+_REFRACTOR_MODIFIERS = (
+    (set(_PARALLEL_COLORS) - {"silver"})
+    | {"white", "yellow", "tri color", "tricolor", "tri colour", "tricolour"}
+    | (set(_SPECIFIC_PARALLEL_TECHNOLOGIES) - {"prizm", "mosaic"})
+)
+_REFRACTOR_PREFIX = re.compile(
+    r"(?<![a-z0-9])(?:" + "|".join(map(re.escape, sorted(_REFRACTOR_MODIFIERS))) + r")$"
+)
+_GENERIC_FINISH_WORDS = _PLAIN_REFRACTORS | {"parallel", "holiday", "winter"}
+
+
+def _qualified_refractor(text: str, product_name: object) -> bool:
+    # Bind the modifier to the finish. A colour elsewhere in the player's
+    # team or a product word such as Holiday does not qualify a generic finish.
+    normalized = normalize_text(text)
+    for finish in re.finditer(r"(?<![a-z0-9])refractor(?![a-z0-9])|折射?", normalized):
+        # Only the adjacent phrase matters. Keep the work bounded on long lot titles.
+        preceding = normalized[max(0, finish.start() - 48):finish.start()]
+        prefix = preceding.rstrip()
+        if _REFRACTOR_PREFIX.search(prefix):
+            return True
+        # A single colour at the end of a separate Chinese word can be part
+        # of the team name. Never join that suffix to the next word.
+        if prefix != preceding and re.search(r"[一-鿿][红蓝金绿紫黑橙粉青白黄铜]$", prefix):
+            continue
+        prefix = re.sub(r"([红蓝金绿紫黑橙粉青白黄铜])色$", r"\1", prefix)
+        candidate = _parallel_marker_text(prefix + "折", product_name)
+        if any(m.end() == len(candidate) for m in MATERIAL_PARALLEL_PATTERN.finditer(candidate)):
+            return True
+        # Also recognize English pattern names from the existing marker vocabulary.
+        if any(m.end() == len(prefix) and m.group() not in _GENERIC_FINISH_WORDS
+               for m in MATERIAL_PARALLEL_PATTERN.finditer(prefix) if m.group().isascii()):
+            return True
+    return False
+
+
 def parallel_title_has_conflicting_specificity(
     text: str,
     target: object,
     aliases: tuple[str, ...] = (),
+    *,
+    product_name: object = None,
 ) -> bool:
     """Detect a longer same-colour parallel that a short alias must not absorb.
 
@@ -151,6 +190,8 @@ def parallel_title_has_conflicting_specificity(
     translation of a checklist ``Blue Prizm``; that one audited spelling is a
     synonym of *Prizm*, while an English ``Blue Laser`` remains a distinct card.
     """
+    if normalize_text(target) in _PLAIN_REFRACTORS and _qualified_refractor(text, product_name):
+        return True
     target_color = _parallel_color(target)
     if target_color is None:
         return False
@@ -192,11 +233,13 @@ def parallel_matches_title(
     text: str,
     target: object,
     aliases: tuple[str, ...] = (),
+    *,
+    product_name: object = None,
 ) -> bool:
     """Match a parallel only after ruling out a more specific same-colour name."""
     if not normalize_text(target):
         return False
-    if parallel_title_has_conflicting_specificity(text, target, aliases):
+    if parallel_title_has_conflicting_specificity(text, target, aliases, product_name=product_name):
         return False
 
     target_normalized = normalize_text(target)
@@ -316,6 +359,10 @@ def has_material_parallel_marker(
     for term in ignored_card_kind_terms:
         if str(term or "").strip():
             candidate = re.sub(re.escape(str(term)), " ", candidate, flags=re.I)
+    return bool(MATERIAL_PARALLEL_PATTERN.search(_parallel_marker_text(candidate, product_name)))
+
+
+def _parallel_marker_text(candidate: str, product_name: object) -> str:
     normalized_product = re.sub(
         r"[^0-9a-z一-鿿]+", " ", str(product_name or "").casefold()
     ).strip()
@@ -337,7 +384,7 @@ def has_material_parallel_marker(
             candidate,
             flags=re.I,
         )
-    return bool(MATERIAL_PARALLEL_PATTERN.search(candidate))
+    return candidate
 
 
 def has_ambiguous_finish_marker(title: str) -> bool:

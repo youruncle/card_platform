@@ -549,18 +549,16 @@ def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = No
     if visual_parallel:
         parallel_aliases = tuple(dict.fromkeys((*parallel_aliases, *seller_aliases('parallel', identity.parallel))))
     if parallel:
-        if parallel_title_has_conflicting_specificity(variant_title, parallel, parallel_aliases):
+        specific_conflict = parallel_title_has_conflicting_specificity(
+            variant_title, parallel, parallel_aliases, product_name=identity.product_name)
+        parallel_match = not specific_conflict and parallel_matches_title(
+            variant_title, parallel, parallel_aliases, product_name=identity.product_name)
+        named_finish = bool(explicit_colors) or has_material_parallel_marker(variant_title, identity.product_name)
+        if specific_conflict:
             conflicts.append("平行工艺冲突")
-        elif is_explicit_base_listing(variant_title) and not (
-            parallel_matches_title(variant_title, parallel, parallel_aliases)
-            and (explicit_colors or has_material_parallel_marker(variant_title, identity.product_name))
-        ):
+        elif is_explicit_base_listing(variant_title) and not (parallel_match and named_finish):
             conflicts.append("平行与 Base 冲突")
-        elif parallel_matches_title(variant_title, parallel, parallel_aliases) and (
-            explicit_colors
-            or has_material_parallel_marker(variant_title, identity.product_name)
-            or any(_phrase_in_title(a, variant_title) for a in parallel_aliases)
-        ):
+        elif parallel_match and (named_finish or any(_phrase_in_title(a, variant_title) for a in parallel_aliases)):
             score += 5
             reasons.append("平行一致")
         else:
