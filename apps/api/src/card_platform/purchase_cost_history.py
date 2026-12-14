@@ -4,7 +4,7 @@ import asyncio
 from card_platform.purchase_cost import OrderCapture, evidence_hash
 from card_platform.purchase_cost_archive import PurchaseArchive, fingerprint
 from card_platform.purchase_cost_images import PurchaseImageObserver
-from card_platform.purchase_cost_catalog import extract_product
+from card_platform.purchase_cost_catalog import prepare_product_index
 
 
 class PurchaseHistoryService:
@@ -64,8 +64,7 @@ class PurchaseHistoryService:
                 async with asyncio.timeout(100):
                     gallery, images = await observer.gallery_bytes(line)
                     stage = 'transcription'
-                    product = await extract_product(archive, observer, line, gallery, images)
-                archive.write('runs', fingerprint(['product-index', line_key]), product)
+                    await prepare_product_index(archive, observer, line, gallery, images)
             except Exception as error:
                 known = {'product field semantics unverified','product field photo unverified',
                          'product photo scope incomplete','product photo budget',

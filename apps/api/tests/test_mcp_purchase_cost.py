@@ -48,6 +48,25 @@ async def test_lookup_preview_does_not_schedule_automatic_cost_continuation(muta
         assert not await (await conn.execute('SELECT 1 FROM automatic_purchase_cost WHERE item_id=%s', (ids[0],))).fetchone()
 
 
+async def test_pending_product_preparation_leaves_a_resumable_readonly_result(mutation_case, monkeypatch):
+    tools, principal, ids = mutation_case
+    service = PurchaseCostService()
+    pending = {'code': 'multi_photo_pending', 'stage': 'product_evidence'}
+    monkeypatch.setattr(service, 'search_plan', AsyncMock(return_value={'status': 'ready', 'keywords': ['Curry']}))
+    monkeypatch.setattr(service, 'candidates', AsyncMock(return_value={'candidates': [], 'rejected': []}))
+    monkeypatch.setattr(service, 'confirm', AsyncMock())
+    monkeypatch.setattr(service, 'sync', AsyncMock())
+    monkeypatch.setattr(service, 'prepare_bundle_inference', AsyncMock())
+    monkeypatch.setattr(service, 'prepare_visual_inference', AsyncMock(return_value={'issues': [pending]}))
+    async with tools.database.connection() as conn:
+        result = await service._resolve_search(conn, principal.owner_id, ids[0], [capture()], True,
+                                               trace={'recall': {}}, preview_only=True)
+    assert result['status'] == 'unmatched'
+    assert result['verification_issues'] == [pending]
+    assert '重新发起只读查询' in result['reason']
+    service.confirm.assert_not_awaited()
+
+
 async def test_durable_lookup_idempotency_ownership_and_readonly_worker(mutation_case):
     from card_platform.mcp.purchase_cost import PurchaseLookupTools, PurchaseLookupWorker, StartPurchaseLookup
     tools, principal, ids = mutation_case
