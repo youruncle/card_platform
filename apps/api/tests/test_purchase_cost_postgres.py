@@ -711,6 +711,145 @@ def test_soft_mismatch_visual_inference_and_duplicate_snapshot(client,monkeypatc
             assert audit['evidence']['match_method']=='inferred'
 
 
+@pytest.mark.parametrize("case", ["paid", "display_only", "incomplete", "source_conflict",
+                                  "stale_capture", "cached_display_only", "competing", "resume", "transient"])
+def test_purchase_lookup_prepares_only_one_eligible_product(client, monkeypatch, case):
+    import json
+    from datetime import datetime, timedelta, timezone
+    from hashlib import sha256
+    from io import BytesIO
+
+    from PIL import Image
+
+    from card_platform import purchase_cost_catalog, purchase_cost_images
+    from card_platform.purchase_cost_archive import PurchaseArchive, fingerprint
+
+    owner = register(client)
+    player = "Product Evidence Fixture"
+    created = client.post("/v1/portfolio/items", json={
+        "owner_id": owner,
+        "card": dict(player_name=player, brand_name="Topps", product_name="Chrome Black",
+                     season_start=2025, card_number="FX-17"),
+        "serial_number": 7, "serial_total": 50,
+        "notes": "采购来源: https://cardhobby.com.cn/market/item/999999" if case == "source_conflict" else None,
+    })
+    assert created.status_code == 201, created.text
+    item_id = created.json()["id"]
+    output = BytesIO()
+    Image.new("RGB", (32, 32), "white").save(output, format="PNG")
+    photo = output.getvalue()
+    uploads = get_settings().resolved_upload_dir
+    for side in ("front", "back"):
+        (uploads / f"product-{side}.png").write_bytes(photo)
+
+    async def set_target_images():
+        async with await AsyncConnection.connect(os.environ["TEST_DATABASE_URL"]) as conn:
+            await conn.execute(
+                "UPDATE collection_item SET image_front_url=%s,image_back_url=%s WHERE id=%s",
+                ("/uploads/product-front.png", "/uploads/product-back.png", item_id),
+            )
+
+    asyncio.run(set_target_images())
+    calls = []
+    reviewed = []
+
+    async def gallery(self, http, line):
+        calls.append(line["item_id"])
+        if case == "transient" and len(calls) == 1:
+            raise TimeoutError("fixture temporary gallery timeout")
+        if case == "resume" and line["item_id"] == "910002":
+            raise ValueError("fixture first gallery unavailable")
+        return dict(source_url=line["item_url"], image_urls=line["image_urls"])
+
+    async def image(http, url, *args, **kwargs):
+        return photo
+
+    async def transcribe(archive, observer, line, album, images):
+        return dict(
+            binding=dict(contract=purchase_cost_catalog.CONTRACT, item_id=line["item_id"],
+                         item_url=line["item_url"], image_hashes=[sha256(p).hexdigest() for p in images]),
+            observations=dict(single_card=True, photos=[dict(index=0, role="front"), dict(index=1, role="back")],
+                              fields=[dict(kind=kind, value=value, text=value, photo=1, origin="printed")
+                                      for kind, value in (("player", player), ("brand", "Topps"),
+                                                          ("product", "Chrome Black"), ("card_number", "FX-17"))]),
+            cost_authorized=False,
+        )
+
+    async def review(self, conn, owner_id, target, card, candidates, unresolved):
+        reviewed.extend(candidates)
+        return dict(attempted=len(candidates), issues=[dict(code="fixture_finish_unconfirmed"), *unresolved])
+
+    monkeypatch.setattr(purchase_cost_images.PurchaseImageObserver, "gallery", gallery)
+    monkeypatch.setattr(purchase_cost_images, "read_bounded", image)
+    monkeypatch.setattr(purchase_cost_catalog, "extract_product", transcribe)
+    monkeypatch.setattr(PurchaseCostService, "observe_purchase_field", review)
+    captures = []
+    title = f"{player} Topps 黑色 7/50编"
+    for offset in range(2 if case in ("competing", "resume") else 1):
+        capture = order(str(910002 + offset), str(910001 + offset), title=title)
+        capture["lines"][0]["image_urls"] = [f"https://images.cardhobby.com/fixture-{offset}-{side}.png"
+                                              for side in ("front", "back")]
+        if case not in ("display_only", "cached_display_only"):
+            capture["paid_total"] = capture["displayed_total"]
+        captures.append(capture)
+    if case == "stale_capture":
+        latest = {**capture, "fetched_at": "2025-09-03T00:00:00Z",
+                  "lines": [{**capture["lines"][0], "title": "Different Fixture Product"}]}
+        synced = client.post("/v1/purchase-cost/sync", json={"orders": [latest]})
+        assert synced.status_code == 200, synced.text
+    if case == "cached_display_only":
+        archive = PurchaseArchive.configured(get_settings(), owner)
+        line = capture["lines"][0]
+        album = dict(source_url=line["item_url"], image_urls=line["image_urls"])
+        archive.save_gallery(line, album, [photo, photo])
+        proof = asyncio.run(transcribe(archive, None, line, album, [photo, photo]))
+        archive.write('runs', fingerprint(['product-index', archive.line_key(line)]),
+                      {**proof, 'requires_paid_receipt': True})
+
+    response = client.post(f"/v1/purchase-cost/items/{item_id}/search-result", json={
+        "orders": captures, "complete": case != "incomplete", "refresh": True,
+    })
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == ("incomplete" if case == "incomplete" else "unmatched")
+    assert client.get(f"/v1/portfolio/items/{item_id}/detail").json()["transactions"] == []
+    if case == "transient":
+        assert calls == ["910002"] and not reviewed
+        assert "product_evidence_retry_later" in {issue["code"] for issue in result["verification_issues"]}
+        payload = {"orders": captures, "complete": True, "refresh": True}
+        again = client.post(f"/v1/purchase-cost/items/{item_id}/search-result", json=payload)
+        assert again.status_code == 200 and calls == ["910002"]
+        archive = PurchaseArchive.configured(get_settings(), owner)
+        for path in (archive.root / 'runs').iterdir():
+            entry = json.loads(path.read_text())
+            if entry['value'].get('retryable'):
+                entry['saved_at'] = (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat()
+                path.write_text(json.dumps(entry))
+        after_cooldown = client.post(f"/v1/purchase-cost/items/{item_id}/search-result", json=payload)
+        assert after_cooldown.status_code == 200 and after_cooldown.json()["status"] == "unmatched"
+        assert calls == ["910002", "910002"]
+        assert len(reviewed) == 1 and not reviewed[0]["automatic"]
+        assert client.get(f"/v1/portfolio/items/{item_id}/detail").json()["transactions"] == []
+    elif case == "resume":
+        assert calls == ["910002"] and not reviewed
+        assert result["trace"]["verification"]["untried_candidates"] == 1
+        again = client.post(f"/v1/purchase-cost/items/{item_id}/search-result", json={
+            "orders": captures, "complete": True, "refresh": True,
+        })
+        assert again.status_code == 200 and again.json()["status"] == "unmatched"
+        assert calls == ["910002", "910003"]
+        assert len(reviewed) == 1 and not reviewed[0]["automatic"]
+        assert client.get(f"/v1/portfolio/items/{item_id}/detail").json()["transactions"] == []
+    elif case in ("paid", "competing"):
+        assert calls == ["910002"]
+        assert len(reviewed) == 1 and not reviewed[0]["automatic"]
+        assert reviewed[0]["review_evidence"]["source"] == "independent_product_images"
+        if case == "competing":
+            assert "multi_photo_pending" in {issue["code"] for issue in result["verification_issues"]}
+    else:
+        assert calls == reviewed == []
+
+
 def test_live_lookup_only_scores_orders_from_this_complete_search(client, monkeypatch):
     """A growing private order archive must not multiply each live lookup's work."""
     import card_platform.purchase_cost_service as costs

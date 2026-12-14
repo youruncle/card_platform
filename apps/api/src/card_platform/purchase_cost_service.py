@@ -6,15 +6,18 @@ from decimal import Decimal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import httpx
 from psycopg.types.json import Jsonb
 
 from card_platform.purchase_cost import OrderCapture, allocate_shipping, evidence_hash, order_errors, score_match, prepare_purchase_recall, purchase_source_conflicts
 from card_platform.purchase_cost_search import build_purchase_cost_search_plan
 from card_platform.purchase_cost_images import multi_review_eligible
 from card_platform.purchase_cost_bundle import bundle_match, same_bundle_layout
+from card_platform.domain.sketch_identity import is_sketch_card
 from card_platform.purchase_cost_visual import load_purchase_visual_reviews, purchase_visual_evidence
 from card_platform.purchase_cost_inference import (
-    inference_key, inference_eligible, apply_inference, title_correction_eligible, TITLE_CORRECTION_CONFLICTS,
+    inference_key, inference_eligible, apply_inference, title_correction_eligible, SOFT_MISSING,
+    TITLE_CORRECTION_CONFLICTS,
 )
 from card_platform.comparable_image_verifier import (
     ComparableImageVerifier, VisualCandidate, visual_asset_binding, normalize_model_visual_decision,
@@ -24,13 +27,75 @@ from card_platform.purchase_cost_knowledge import (
     load_purchase_cost_knowledge, scoped_purchase_cost_knowledge, claim_purchase_observation_attempt,
 )
 from card_platform.purchase_cost_diagnostics import summarize_candidates
-from card_platform.purchase_cost_archive import PurchaseArchive
-from card_platform.purchase_cost_catalog import score_from_product
+from card_platform.purchase_cost_archive import PurchaseArchive, fingerprint
+from card_platform.purchase_cost_catalog import prepare_product_index, score_from_product
 from card_platform.repository import ConflictError, NotFoundError, PortfolioRepository
 from card_platform.schemas import TransactionCreate, TransactionType
 
 logger = logging.getLogger(__name__)
 FIELD_GATE_KEY = hashlib.sha256(b'purchase-cost-candidate-field-v1').hexdigest()
+PRODUCT_EVIDENCE_TITLE_ANCHORS = {
+    '球员姓名或知识库别名一致', '品牌一致', '限编分子与总数一致',
+}
+PRODUCT_EVIDENCE_RETRY_SECONDS = 300
+
+
+def current_product_evidence(archive, line, *, paid_receipt):
+    product = archive.product(line, verify_images=False)
+    if product and product.get('requires_paid_receipt') and not paid_receipt:
+        return None
+    return product
+
+
+def product_evidence_needed(archive, card, line, match, knowledge):
+    if (match['automatic'] or not match['recalled'] or match['conflicts']
+            or '产品' not in match['missing']
+            or is_sketch_card(card.get('insert_name'))
+            or any(card.get(key) for key in (
+                'grade_company', 'grade_value', 'grade_cert_number', 'is_redemption',
+                'is_autograph', 'is_memorabilia', 'is_patch',
+            ))):
+        return False
+    if (PRODUCT_EVIDENCE_TITLE_ANCHORS <= set(match['reasons'])
+            and set(match['missing']) <= SOFT_MISSING):
+        return True
+    historical = archive.product_for_refresh(line)
+    if historical is None:
+        return False
+    # Historical text can select the product for a fresh read. It must not
+    # become the score used to select or assign a purchase unit.
+    discovery = score_from_product(card, line, knowledge, historical, scorer=score_match)
+    return multi_review_eligible(card, discovery)
+
+
+async def prepare_recalled_product(archive, line, key):
+    from card_platform.purchase_cost_images import PurchaseImageObserver
+
+    # Resolution holds the owner's purchase lock. Save the attempt before
+    # making external calls so a rollback cannot restart the same read.
+    archive.write('runs', key, {'started': True})
+    try:
+        observer = PurchaseImageObserver(get_settings())
+        observer.archive = archive
+        async with asyncio.timeout(45):
+            gallery, images = await observer.gallery_bytes(line)
+            return await prepare_product_index(archive, observer, line, gallery, images,
+                                               requires_paid_receipt=True)
+    except (TimeoutError, httpx.TransportError) as error:
+        archive.write('runs', key, {'retryable': True})
+        logger.warning('purchase_product_evidence_failed error_type=%s', type(error).__name__)
+    except Exception as error:
+        logger.warning('purchase_product_evidence_failed error_type=%s', type(error).__name__)
+    return None
+
+
+def current_product_attempt(archive, key):
+    attempt = archive.read('runs', key, max_age=PurchaseArchive.FRESH_SECONDS)
+    if not isinstance(attempt, dict):
+        return None
+    if attempt.get('retryable'):
+        return archive.read('runs', key, max_age=PRODUCT_EVIDENCE_RETRY_SECONDS)
+    return attempt
 
 
 def field_scope(decision):
@@ -273,7 +338,9 @@ class PurchaseCostService:
                         or not same_bundle_layout(unit['bundle_evidence'], decision)):
                     continue
             else:
-                product = archive.product(line, verify_images=False)
+                product = current_product_evidence(
+                    archive, line, paid_receipt=(order.get('paid_total') is not None
+                                                 and order.get('shipping_basis', 'order') == 'order'))
                 if not recalled(line) and not decision and not product:
                     continue
                 visual = purchase_visual_evidence(card, line, visual_reviews)
@@ -344,7 +411,9 @@ class PurchaseCostService:
             raise ConflictError('待核验订单超过处理上限，未将截断证据判断为唯一同款')
         for order in blocked_orders:
             for line in order['capture']['lines']:
-                product = archive.product(line, verify_images=False)
+                product = current_product_evidence(
+                    archive, line, paid_receipt=(order['capture'].get('paid_total') is not None
+                                                 and order['capture'].get('shipping_basis', 'order') == 'order'))
                 if (str(order['id']), line['item_id']) in observed or (not recalled(line) and not product):
                     continue
                 match = score_from_product(card, line, knowledge, product, scorer=score_match)
@@ -558,6 +627,11 @@ class PurchaseCostService:
             if complete and orders:
                 await self.prepare_bundle_inference(conn,owner_id,item_id,orders)
                 visual_summary = await self.prepare_visual_inference(conn,owner_id,item_id,orders,refresh) or {}
+                pending_products = sum(issue.get('stage') == 'product_evidence'
+                                       and issue.get('code') == 'multi_photo_pending'
+                                       for issue in visual_summary.get('issues', []))
+                if pending_products:
+                    visual_summary['untried_candidates'] = visual_summary.get('untried_candidates', 0) + pending_products
             trace['verification'] = visual_summary
             fresh_ids = {order.external_order_id for order in orders}
             preview = await self.candidates(conn, owner_id, item_id, refresh=refresh, order_scope=fresh_ids)
@@ -582,8 +656,11 @@ class PurchaseCostService:
                                 verification_issues=visual_summary['issues'],
                                 reason="发现多件同款购买记录，请选择与这张卡对应的一件")
             if visual_summary.get('issues'):
+                reason = '购买候选的图片核验尚未完整结束，无法确认唯一订单；原成本未修改'
+                if preview_only and pending_products:
+                    reason = '还有候选商品图待核验，可重新发起只读查询继续处理。原成本未修改'
                 return dict(status='unmatched',candidates=[],rejected=[],verification_issues=visual_summary['issues'],
-                            reason='购买候选的图片核验尚未完整结束，无法确认唯一订单；原成本未修改')
+                            reason=reason)
             if len(eligible) > 1:
                 return dict(status="needs_confirmation", candidates=eligible, rejected=[],
                             reason="发现多件同款购买记录，请选择与这张卡对应的一件")
@@ -773,23 +850,31 @@ class PurchaseCostService:
                       and inference_eligible(card,row) and row['image_urls']]
         knowledge = await load_purchase_cost_knowledge(conn, card)
         units = await conn.execute('''SELECT u.id,u.item_id,o.external_order_id,
-            EXISTS(SELECT 1 FROM cardhobby_cost_assignment a WHERE a.unit_id=u.id
-                   AND NOT (%s AND a.collection_item_id=%s)) AS occupied
+            o.evidence_hash AS order_evidence_hash,a.collection_item_id AS assigned_item,
+            (a.collection_item_id IS NOT NULL AND NOT (%s AND a.collection_item_id=%s)) AS occupied
             FROM cardhobby_purchase_unit u JOIN cardhobby_purchase_order o ON o.id=u.order_id
+            LEFT JOIN cardhobby_cost_assignment a ON a.unit_id=u.id AND a.owner_id=u.owner_id
             WHERE u.owner_id=%s AND o.owner_id=%s AND o.external_order_id=ANY(%s)
-              AND u.active AND u.bundle_index=0''',
+              AND u.active AND u.bundle_index=0
+            ORDER BY o.external_order_id,u.item_id,u.unit_index''',
             (refresh, item_id, owner_id, owner_id, sorted(fresh_ids)))
         unit_rows = await units.fetchall()
         available = {(row['external_order_id'], row['item_id']): row['id']
                      for row in unit_rows if not row['occupied']}
+        unassigned = {(row['external_order_id'], row['item_id']): row.get('order_evidence_hash')
+                      for row in unit_rows if row.get('assigned_item') is None and not row['occupied']}
         # Historical scope can be excluded by current negative photo evidence
         # even if another inventory item owns the unit. This map is used only
         # for field review; it never adds an available purchase candidate.
         review_units = {(row['external_order_id'], row['item_id']): row['id']
                         for row in unit_rows if row['occupied']}
+        hashes = card.get('image_content_hashes') or {}
+        has_target_pair = bool(hashes.get('front') and hashes.get('back'))
+        product_step_used = False
         for order in orders:
             if order_errors(order):
                 continue
+            order_hash = evidence_hash(order)
             for captured in order.lines:
                 line = captured.model_dump(mode='json')
                 ref = (order.external_order_id, line['item_id'])
@@ -797,7 +882,8 @@ class PurchaseCostService:
                 review_only = not unit and ref in rebuilt_refs and ref in review_units
                 if ref in pending_refs | rebuilt_refs and not unit and not review_only:
                     unresolved.append(dict(order_id=ref[0],item_id=ref[1],code='previous_candidate_unavailable'))
-                product = archive.product(line, verify_images=False)
+                paid_receipt = order.paid_total is not None and order.shipping_basis == 'order'
+                product = current_product_evidence(archive, line, paid_receipt=paid_receipt)
                 match = score_from_product(card, line, knowledge, product, scorer=score_match)
                 if ref in rebuilt_refs:
                     match = {**match, 'recalled': True, 'automatic': False,
@@ -807,9 +893,37 @@ class PurchaseCostService:
                        for row in preview['candidates']):
                     continue
                 review_unit = unit or (review_units.get(ref) if review_only else None)
+                if (product is None and has_target_pair and unassigned.get(ref) == order_hash
+                        and paid_receipt
+                        and line['quantity'] == 1 and line['image_urls']
+                        and not multi_review_eligible(card, match) and not title_correction_eligible(card, match)
+                        and not purchase_source_conflicts(card, line)
+                        and product_evidence_needed(archive, card, line, match, knowledge)):
+                    issue = dict(order_id=ref[0], item_id=ref[1], unit_id=str(unit))
+                    key = fingerprint(['purchase-product-evidence-attempt-v1',
+                                       archive.line_key(line), order_hash])
+                    attempt = current_product_attempt(archive, key)
+                    if attempt:
+                        code = ('product_evidence_retry_later' if attempt.get('retryable')
+                                else 'candidate_identity_incomplete')
+                        unresolved.append({**issue, 'code': code})
+                        continue
+                    if product_step_used:
+                        unresolved.append({**issue, 'code': 'multi_photo_pending', 'stage': 'product_evidence'})
+                        continue
+                    product_step_used = True
+                    product = await prepare_recalled_product(archive, line, key)
+                    if product is not None:
+                        match = score_from_product(card, line, knowledge, product, scorer=score_match)
+                    if not multi_review_eligible(card, match):
+                        attempt = current_product_attempt(archive, key)
+                        code = ('product_evidence_retry_later' if attempt and attempt.get('retryable')
+                                else 'candidate_identity_incomplete')
+                        unresolved.append({**issue, 'code': code})
+                        continue
                 if (review_unit and line['quantity'] == 1 and line['image_urls']
                         and (multi_review_eligible(card, match) or title_correction_eligible(card, match) or ref in rebuilt_refs)):
-                    candidates.append(dict(unit_id=str(review_unit), evidence_hash=evidence_hash(order),
+                    candidates.append(dict(unit_id=str(review_unit), evidence_hash=order_hash,
                                            order_id=order.external_order_id, **line, **match,
                                            field_review_only=bool(review_only)))
                 elif unit and title_correction_eligible(card, match):

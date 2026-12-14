@@ -14,6 +14,22 @@ def fingerprint(value):
                                      default=str).encode()).hexdigest()
 
 
+def validate_gallery_binding(line, gallery, image_count):
+    from card_platform.ingestion.cardhobby_public_item import canonical_public_item_url
+    from card_platform.purchase_cost_images import MAX_PHOTOS, image_url_allowed
+
+    source = canonical_public_item_url(line.get('item_url'))
+    primary_urls = line.get('image_urls')
+    urls = gallery.get('image_urls') if isinstance(gallery, dict) else None
+    if (not source or not line.get('item_id') or not isinstance(primary_urls, list)
+            or not primary_urls or not isinstance(urls, list)
+            or not 1 <= len(urls) <= MAX_PHOTOS or len(urls) != image_count
+            or any(not image_url_allowed(url) for url in urls)
+            or primary_urls[0] not in urls or gallery.get('source_url') != source
+            or gallery.get('primary_image_url', primary_urls[0]) != primary_urls[0]):
+        raise ValueError('unbound purchase gallery')
+
+
 class PurchaseArchive:
     CONTRACT = 'purchase-private-archive-v1'
     FRESH_SECONDS = 86400
@@ -135,15 +151,9 @@ class PurchaseArchive:
         return fingerprint({key: line.get(key) for key in ('item_id', 'item_url', 'image_urls')})
 
     def save_gallery(self, line, gallery, images):
-        from card_platform.purchase_cost_images import MAX_PHOTOS, image_url_allowed, validate_photo
-        from card_platform.ingestion.cardhobby_public_item import canonical_public_item_url
-        urls = gallery.get('image_urls') or []
-        if (not 1 <= len(urls) <= MAX_PHOTOS or len(urls) != len(images)
-                or any(not image_url_allowed(url) for url in urls)
-                or not line.get('image_urls') or line['image_urls'][0] not in urls
-                or not canonical_public_item_url(line.get('item_url'))
-                or gallery.get('source_url') != canonical_public_item_url(line['item_url'])):
-            raise ValueError('unbound purchase gallery')
+        from card_platform.purchase_cost_images import validate_photo
+
+        validate_gallery_binding(line, gallery, len(images))
         hashes = []
         for image in images:
             validate_photo(image)
@@ -153,56 +163,62 @@ class PurchaseArchive:
         self.write('galleries', self.line_key(line), dict(gallery=gallery, image_hashes=hashes))
 
     def gallery(self, line):
-        from card_platform.purchase_cost_images import MAX_PHOTOS, MAX_BYTES, validate_photo
-        row = self.read('galleries', self.line_key(line), max_age=86400)
-        if not row:
-            return None
         try:
-            hashes = row['image_hashes']
-            if not 1 <= len(hashes) <= MAX_PHOTOS:
-                return None
-            images = []
-            for key in hashes:
-                path = self.path('blobs', key)
-                if path.is_symlink() or path.stat().st_size > MAX_BYTES:
-                    return None
-                image = path.read_bytes()
-                if hashlib.sha256(image).hexdigest() != key:
-                    return None
-                validate_photo(image)
-                images.append(image)
-            return row['gallery'], images
+            gallery, hashes = self._gallery_metadata(line, self.FRESH_SECONDS)
+            return gallery, self._gallery_images(hashes, verify_images=True)
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
-    def product(self, line, *, verify_images=True):
-        from card_platform.purchase_cost_catalog import CONTRACT, validate_product
-        row = self.read('runs', fingerprint(['product-index', self.line_key(line)]))
-        if not row:
-            return None
-        metadata = self.read('galleries', self.line_key(line), max_age=86400)
-        if not metadata:
-            return None
-        try:
-            hashes = metadata['image_hashes']
-            from card_platform.purchase_cost_images import MAX_BYTES, MAX_PHOTOS
-            if not 1 <= len(hashes) <= MAX_PHOTOS:
-                return None
-            for key in hashes:
-                path = self.path('blobs',key)
-                if path.is_symlink() or not 0 < path.stat().st_size <= MAX_BYTES:
-                    return None
+    def _gallery_metadata(self, line, max_age):
+        row = self.read('galleries', self.line_key(line), max_age=max_age)
+        if not isinstance(row, dict):
+            raise ValueError('missing purchase gallery')
+        gallery, hashes = row['gallery'], row['image_hashes']
+        if not isinstance(hashes, list):
+            raise ValueError('invalid purchase image hashes')
+        validate_gallery_binding(line, gallery, len(hashes))
+        return gallery, hashes
+
+    def _gallery_images(self, hashes, *, verify_images):
+        from card_platform.purchase_cost_images import MAX_BYTES, validate_photo
+
+        images = []
+        for key in hashes:
+            path = self.path('blobs', key)
+            if path.is_symlink() or not 0 < path.stat().st_size <= MAX_BYTES:
+                raise ValueError('invalid purchase image')
             if verify_images:
-                cached = self.gallery(line)
-                if not cached:
-                    return None
-                hashes = [hashlib.sha256(b).hexdigest() for b in cached[1]]
+                image = path.read_bytes()
+                if hashlib.sha256(image).hexdigest() != key:
+                    raise ValueError('invalid purchase image hash')
+                validate_photo(image)
+                images.append(image)
+        return images
+
+    def product(self, line, *, verify_images=True, expected_gallery=None):
+        return self._product(line, max_age=self.FRESH_SECONDS, verify_images=verify_images,
+                             expected_gallery=expected_gallery)
+
+    def product_for_refresh(self, line):
+        """Return historical evidence only for deciding whether to refresh its listing."""
+        return self._product(line, max_age=None, verify_images=True, expected_gallery=None)
+
+    def _product(self, line, *, max_age, verify_images, expected_gallery):
+        from card_platform.purchase_cost_catalog import CONTRACT, validate_product
+
+        try:
+            row = self.read('runs', fingerprint(['product-index', self.line_key(line)]))
+            if not isinstance(row, dict) or row.get('cost_authorized') is not False:
+                return None
+            gallery, hashes = self._gallery_metadata(line, max_age)
             binding = row['binding']
-            if (binding['contract'] != CONTRACT or binding['item_id'] != line['item_id']
+            if ((expected_gallery is not None and gallery != expected_gallery)
+                    or binding['contract'] != CONTRACT or binding['item_id'] != line['item_id']
                     or binding['item_url'] != line['item_url']
                     or binding['image_hashes'] != hashes):
                 return None
-            validate_product(row['observations'], len(hashes))
-            return row
+            observations = validate_product(row['observations'], len(hashes))
+            self._gallery_images(hashes, verify_images=verify_images)
+            return {**row, 'observations':observations.model_dump(mode='json')}
         except (OSError, ValueError, KeyError, TypeError):
             return None

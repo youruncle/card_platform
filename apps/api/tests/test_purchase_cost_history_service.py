@@ -29,7 +29,7 @@ async def test_product_preparation_overlaps_two_independent_listings_with_bound(
         await asyncio.wait_for(both.wait(),.2)
         return dict(cost_authorized=False)
     monkeypatch.setattr(module.PurchaseImageObserver,'gallery_bytes',images)
-    monkeypatch.setattr(module,'extract_product',extract)
+    monkeypatch.setattr(module,'prepare_product_index',extract)
     result=await module.PurchaseHistoryService(settings,Account(),None).prepare(None,owner,limit=2)
     assert result['ready_products']==2 and result['failed']==0
 
@@ -124,7 +124,7 @@ async def test_empty_browser_capture_resolves_complete_owned_archive_on_server(m
     monkeypatch.setattr(cardhobby_account_api, 'account_service', lambda: Account())
     service = PurchaseCostService()
     seen = []
-    async def resolve(conn, owner, item, orders, complete, refresh=False, *, trace):
+    async def resolve(conn, owner, item, orders, complete, refresh=False, *, trace, preview_only=False):
         seen.extend(orders)
         return {'status':'unmatched','candidates':[]}
     monkeypatch.setattr(service, '_resolve_search', resolve)
@@ -150,7 +150,7 @@ async def test_preparation_progress_restarts_when_same_order_has_changed_images(
     async def extract(*args):
         return {'cost_authorized':False}
     monkeypatch.setattr(module.PurchaseImageObserver,'gallery_bytes',images)
-    monkeypatch.setattr(module,'extract_product',extract)
+    monkeypatch.setattr(module,'prepare_product_index',extract)
     service = module.PurchaseHistoryService(settings,Account(),None)
     assert (await service.prepare(None,owner))['ready_products'] == 1
     row['lines'][0]['image_urls'] = ['https://images.cardhobby.com/b.png']
@@ -160,9 +160,13 @@ async def test_preparation_progress_restarts_when_same_order_has_changed_images(
 
 
 @pytest.mark.asyncio
-async def test_expired_gallery_is_reprepared_even_when_orders_are_unchanged(monkeypatch, tmp_path):
-    import json, hashlib
-    from datetime import datetime,timedelta,timezone
+@pytest.mark.parametrize('changed_images', [False, True])
+async def test_expired_gallery_is_reprepared_even_when_orders_are_unchanged(monkeypatch, tmp_path, changed_images):
+    import hashlib
+    import json
+    from io import BytesIO
+    from PIL import Image
+    from card_platform import purchase_cost_catalog as catalog
     from card_platform import purchase_cost_history as module
     from card_platform.purchase_cost_archive import PurchaseArchive
     from card_platform.purchase_cost_catalog import CONTRACT
@@ -177,22 +181,160 @@ async def test_expired_gallery_is_reprepared_even_when_orders_are_unchanged(monk
     a = PurchaseArchive.configured(settings,owner)
     a.save_page(dict(account_key='a'*64,orders=[row],complete=True,next_cursor=None),None)
     calls = []
+    transcriptions = []
+    updated = BytesIO()
+    Image.new('RGB', (32, 32), 'black').save(updated, format='PNG')
+    photo = picture()
+
     async def images(self,line):
         calls.append(line['item_id'])
         gallery = {'image_urls':line['image_urls'],'source_url':line['item_url']}
-        a.save_gallery(line,gallery,[picture()])
-        return gallery,[picture()]
-    async def extract(archive,observer,line,*args):
+        a.save_gallery(line,gallery,[photo])
+        return gallery,[photo]
+
+    async def extract(archive,observer,line,gallery,images):
+        image_hashes = [hashlib.sha256(image).hexdigest() for image in images]
+        transcriptions.append(image_hashes)
         return dict(binding=dict(contract=CONTRACT,item_id=line['item_id'],item_url=line['item_url'],
-                                 image_hashes=[hashlib.sha256(picture()).hexdigest()]),
+                                 image_hashes=image_hashes),
                     observations=dict(photos=[dict(index=0,role='front')],fields=[],single_card=True),
                     cost_authorized=False)
+
     monkeypatch.setattr(module.PurchaseImageObserver,'gallery_bytes',images)
-    monkeypatch.setattr(module,'extract_product',extract)
+    monkeypatch.setattr(catalog,'extract_product',extract)
     service = module.PurchaseHistoryService(settings,Account(),None)
     await service.prepare(None,owner)
     path = next((a.root/'galleries').iterdir());body=json.loads(path.read_text())
     body['saved_at']=(datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
     path.write_text(json.dumps(body))
+    if changed_images:
+        photo = updated.getvalue()
     result=await service.prepare(None,owner)
     assert result['attempted']==1 and len(calls)==2
+    assert len(transcriptions) == (2 if changed_images else 1)
+    assert a.product(row['lines'][0])['binding']['image_hashes'] == [hashlib.sha256(photo).hexdigest()]
+
+
+def test_expired_product_is_only_a_refresh_hint_and_validates_archived_bytes(tmp_path):
+    import hashlib
+    import json
+    from card_platform.purchase_cost_archive import fingerprint
+    from card_platform.purchase_cost_catalog import CONTRACT
+    from test_purchase_cost_archive import archive, line, picture
+
+    a = archive(tmp_path)
+    listing = line()
+    image = picture()
+    gallery = {'image_urls':listing['image_urls'], 'source_url':listing['item_url']}
+    image_hash = hashlib.sha256(image).hexdigest()
+    product = {
+        'binding': {'contract':CONTRACT, 'item_id':listing['item_id'],
+                    'item_url':listing['item_url'], 'image_hashes':[image_hash]},
+        'observations': {'photos':[{'index':0, 'role':'front'}], 'fields':[], 'single_card':True},
+        'cost_authorized': False,
+    }
+    line_key = a.line_key(listing)
+    a.save_gallery(listing, gallery, [image])
+    index_key = fingerprint(['product-index', line_key])
+    a.write('runs', index_key, product)
+    path = a.path('galleries', line_key)
+    envelope = json.loads(path.read_text())
+    envelope['saved_at'] = (datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
+    path.write_text(json.dumps(envelope))
+
+    assert a.product(listing) is None
+    assert a.product_for_refresh(listing) == product
+    assert archive(tmp_path).product_for_refresh(listing) is None
+    assert a.product_for_refresh({**listing, 'item_id':'999'}) is None
+
+    envelope['value']['gallery']['source_url'] = 'https://cardhobby.com.cn/market/item/999'
+    path.write_text(json.dumps(envelope))
+    assert a.product_for_refresh(listing) is None
+    envelope['value']['gallery']['source_url'] = gallery['source_url']
+    path.write_text(json.dumps(envelope))
+
+    a.write('runs', index_key, {**product, 'observations':{'photos':[]}})
+    assert a.product_for_refresh(listing) is None
+    a.write('runs', index_key, product)
+    a.path('blobs', image_hash).write_bytes(b'corrupted')
+    assert a.product_for_refresh(listing) is None
+
+
+@pytest.mark.asyncio
+async def test_product_index_does_not_reuse_when_passed_bytes_differ_from_archived_bytes(monkeypatch, tmp_path):
+    import hashlib
+    from io import BytesIO
+    from PIL import Image
+    from card_platform import purchase_cost_catalog as catalog
+    from card_platform.purchase_cost_archive import fingerprint
+    from test_purchase_cost_archive import archive, line, picture
+
+    a = archive(tmp_path)
+    listing = line()
+    gallery = {'image_urls':listing['image_urls'], 'source_url':listing['item_url']}
+    old_image = picture()
+    a.save_gallery(listing, gallery, [old_image])
+    updated = BytesIO()
+    Image.new('RGB', (32, 32), 'black').save(updated, format='PNG')
+    new_image = updated.getvalue()
+
+    def product(image):
+        return {
+            'binding': {'contract':catalog.CONTRACT, 'item_id':listing['item_id'],
+                        'item_url':listing['item_url'], 'image_hashes':[hashlib.sha256(image).hexdigest()]},
+            'observations': {'photos':[{'index':0, 'role':'front'}], 'fields':[], 'single_card':True},
+            'cost_authorized': False,
+        }
+
+    index_key = fingerprint(['product-index', a.line_key(listing)])
+    a.write('runs', index_key, product(old_image))
+
+    async def extract(archive, observer, line, gallery, images):
+        assert images == [new_image]
+        return product(new_image)
+
+    monkeypatch.setattr(catalog, 'extract_product', extract)
+    result = await catalog.prepare_product_index(a, None, listing, gallery, [new_image])
+    assert result == product(new_image)
+    assert a.read('runs', index_key) == result
+    assert a.product(listing) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cached_observations', [{}, {'observations': {'photos': []}}])
+async def test_product_preparation_retranscribes_invalid_cached_observations(
+    monkeypatch, tmp_path, cached_observations,
+):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+    from card_platform import purchase_cost_catalog as catalog
+    from card_platform.purchase_cost_archive import fingerprint
+    from card_platform.purchase_cost_images import PurchaseImageObserver
+    from test_purchase_cost_archive import archive, line, picture
+
+    observer = PurchaseImageObserver(Settings(vision_api_key='fixture', upload_dir=str(tmp_path/'uploads')))
+    a = archive(tmp_path/'private')
+    listing, image = line(), picture()
+    gallery = {'image_urls':listing['image_urls'], 'source_url':listing['item_url']}
+    a.save_gallery(listing, gallery, [image])
+    binding = dict(contract=catalog.CONTRACT, model=observer.verifier.parallel_model,
+                   item_id=listing['item_id'], item_url=listing['item_url'],
+                   image_hashes=[hashlib.sha256(image).hexdigest()])
+    key = fingerprint(binding)
+    a.write('products', key, dict(binding=binding, cost_authorized=False, **cached_observations))
+    expected = {'photos':[{'index':0, 'role':'front'}], 'fields':[], 'single_card':True}
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content=json.dumps(expected))),
+        ])
+
+    monkeypatch.setattr(observer.verifier.client.chat.completions, 'create', create)
+    refreshed = await catalog.prepare_product_index(a, observer, listing, gallery, [image])
+    assert refreshed['observations'] == expected
+    assert a.read('products', key) == refreshed == a.product(listing)
+    assert await catalog.prepare_product_index(a, observer, listing, gallery, [image]) == refreshed
+    assert len(calls) == 1
