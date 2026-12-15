@@ -258,6 +258,52 @@ def test_same_color_different_parallel_technology_never_auto_matches(variant):
     assert result["conflicts"], result
 
 
+@pytest.fixture
+def ice_knowledge():
+    return KnowledgeResolver({"entities": [
+        {"id": "ice", "entity_type": "parallel", "canonical_name": "Cracked Ice",
+         "aliases": ["碎冰", "冰裂"]},
+    ]})
+
+
+@pytest.mark.parametrize("finish", [
+    "粉碎冰折 折射", "粉色冰裂折", "蓝 碎冰折", "碎冰粉折", "红色 Cracked Ice",
+    "Pink Cracked Ice", "Cracked Ice Pink", "Pink Prizm Cracked Ice", "Blue 碎冰",
+    "Yellow Cracked Ice", "White Cracked Ice",
+])
+def test_unqualified_technology_does_not_absorb_a_colored_parallel(finish, ice_knowledge):
+    line = title_line(f"2025 Topps NBA Hoops Test Player {finish}")
+    for notes in ("", line["item_url"]):
+        result = score_match(base_card(parallel_name="Cracked Ice", notes=notes), line, ice_knowledge)
+        assert not result["automatic"], result
+        assert "平行工艺冲突" in result["conflicts"]
+        assert "平行一致" not in result["reasons"]
+
+
+@pytest.mark.parametrize("parallel,finish", [
+    ("Wave", "Gold Wave"), ("Disco", "Purple Disco"), ("Checkerboard", "Red Checkerboard"),
+])
+def test_color_qualifier_applies_across_technologies(parallel, finish):
+    line = title_line(f"2025 Topps NBA Hoops Test Player {finish}")
+    result = score_match(base_card(parallel_name=parallel), line)
+    assert not result["automatic"], result
+    assert "平行工艺冲突" in result["conflicts"]
+
+
+@pytest.mark.parametrize("parallel,finish", [
+    ("Cracked Ice", "Cracked Ice"), ("Cracked Ice", "碎冰折 银射"),
+    ("Cracked Ice", "掘金 碎冰折"), ("Cracked Ice", "掘金 Cracked Ice"),
+    ("Cracked Ice", "碎冰 黑曼巴"), ("Cracked Ice", "Green Team Cracked Ice"),
+    ("Pink Cracked Ice", "Pink Cracked Ice"), ("Pink Cracked Ice", "粉碎冰折"),
+    ("Gold Wave", "Gold Wave"),
+])
+def test_matching_technology_preserves_same_variant_and_unrelated_words(parallel, finish, ice_knowledge):
+    result = score_match(base_card(parallel_name=parallel),
+                         title_line(f"2025 Topps NBA Hoops Test Player {finish}"), ice_knowledge)
+    assert result["automatic"], result
+    assert "平行一致" in result["reasons"]
+
+
 @pytest.mark.parametrize("finish", [
     "Base 三色折射", "三色 折射", "变形虫折射", "蓝折射", "Blue Wave Refractor",
     "Tri-Color Refractor", "Checkerboard Refractor", "Red White and Blue Refractor",

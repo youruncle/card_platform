@@ -246,7 +246,7 @@ class CardHobbySession:
         # Only a completed live read can establish an empty keyword scope.
         # The archive shortcut also returns an empty list, without this budget.
         if report_budget and not orders:
-            return dict(orders=[], complete=True, remaining_pages=max_pages - pages)
+            return {"orders": [], "complete": True, "remaining_pages": max_pages - pages}
         return {'orders': list(orders.values()), 'complete': True}
 
 

@@ -1148,7 +1148,9 @@ export type CostCandidate = {
   shipping_method?: "prepaid" | "sf_collect"; shipping_basis?: "order" | "owner_default";
   total_cost: string; currency: string; confidence: string; reasons: string[];
   missing: string[]; automatic: boolean;
-  item_url?: string; match_method?: "exact" | "inferred" | "image_title_correction" | "bundle_equal_split"; inference_warnings?: string[];
+  item_url?: string; match_method?: "exact" | "inferred" | "image_title_correction" | "bundle_equal_split" | "multi_image_serial"; inference_warnings?: string[];
+  match_basis?: "corroborated";
+  snapshot_at?: string; order_paid_total?: string | null; order_shipping?: string | null;
   visual_inference?: {verdict: string; confidence: string; reasons: string[]};
 };
 export type CostPreview = { candidates: CostCandidate[]; rejected: {item_id: string; reasons: string[]}[]; reason: string };

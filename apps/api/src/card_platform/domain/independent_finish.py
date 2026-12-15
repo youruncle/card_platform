@@ -120,6 +120,10 @@ class IndependentFinishObservation(BaseModel):
     reason: str
 
     def establishes_same(self) -> bool:
+        return self.confidence >= Decimal(".90") and self.has_matching_front_evidence()
+
+    def has_matching_front_evidence(self) -> bool:
+        """Check the visible evidence separately from the standalone confidence gate."""
         generic = {
             "same",
             "matching",
@@ -134,7 +138,6 @@ class IndependentFinishObservation(BaseModel):
         }
         return (
             self.verdict == "same"
-            and self.confidence >= Decimal(".90")
             and self.layout_match == self.fixed_color_match == self.texture_match == "same"
             and self.artwork_match == "same"
             and (_matching_text_only(self.target, self.candidate) or (
@@ -203,19 +206,23 @@ def requires_text_only_reobservation(confirmation) -> bool:
                     for view in (observation.target, observation.candidate)))
 
 
-def independent_finish_is_current(confirmation, binding) -> bool:
-    """Never promote a free-text reason or a confirmation for different assets."""
+def current_independent_finish(confirmation, binding) -> IndependentFinishObservation | None:
+    """Read an observation only for this exact asset, identity and model contract."""
     if not isinstance(confirmation, dict) or not isinstance(binding, dict) or not binding:
-        return False
+        return None
     if (
         confirmation.get("contract") != INDEPENDENT_FINISH_CONTRACT
         or not str(confirmation.get("model") or "").strip()
         or confirmation.get("evidence_binding") != binding
     ):
-        return False
+        return None
     try:
-        return IndependentFinishObservation.model_validate(
-            confirmation.get("observation")
-        ).establishes_same()
+        return IndependentFinishObservation.model_validate(confirmation.get("observation"))
     except (TypeError, ValueError):
-        return False
+        return None
+
+
+def independent_finish_is_current(confirmation, binding) -> bool:
+    """Never promote a free-text reason or a confirmation for different assets."""
+    observation = current_independent_finish(confirmation, binding)
+    return observation is not None and observation.establishes_same()

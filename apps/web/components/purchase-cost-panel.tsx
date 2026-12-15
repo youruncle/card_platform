@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { actCostJob, confirmCost, createCostJob, finishCostSearchStep, getCostAudit, getCostJob, getCostSearchPlan, listCostJobs, type CostAudit, type CostJob, type CostSearchResult, type CostCandidate } from "../lib/api";
 import { CardHobbyConnectionError, CardHobbyLoginError, connectCostSearch, searchCardHobbyOrders, resolveCostSearchWithFallback } from "../lib/cardhobby-cost-search";
 import { CardHobbyAccountForm } from "./cardhobby-account-form";
+import { recordedCostMessage } from "../lib/use-purchase-cost-lookup";
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : "处理失败，请重试";
 const active = (job: CostJob | null) => !!job && ["queued", "running"].includes(job.status);
@@ -87,7 +88,7 @@ export function PurchaseCostPanel({ itemId, onClose, onRecorded, initialResult, 
         setPreview(result);
         if (result.status === "recorded" && result.recorded) {
           setConfirmed(true);
-          setMessage(`${result.recorded.match_method === "inferred" ? "已推测匹配，请核对订单快照；购入成本" : "已自动填入购入成本"} ¥${result.recorded.total_cost}（卡价 ¥${result.recorded.card_price} + 运费 ¥${result.recorded.shipping}）`);
+          setMessage(`${recordedCostMessage(result.recorded)}（卡价 ¥${result.recorded.card_price} + 运费 ¥${result.recorded.shipping}）`);
         } else {
           setMessage(result.reason);
           if (result.status === "skipped") setConfirmed(true);
@@ -200,6 +201,7 @@ export function PurchaseCostPanel({ itemId, onClose, onRecorded, initialResult, 
       if (controller?.signal.aborted) return;
       setConfirmed(true); setMessage("购入成本已录入。");
       if (closeAfterConfirm) onClose();
+      else setPreview(previous => previous && {...previous, status:"recorded", recorded:candidate});
     } catch (error) {
       if (!controller?.signal.aborted) report(error);
     } finally {
@@ -226,17 +228,17 @@ export function PurchaseCostPanel({ itemId, onClose, onRecorded, initialResult, 
     <p role="status" aria-live="polite">{message}</p>
     {currentItem ? <>
       {label && <p>{label}</p>}
-      {preview?.recorded && <details className="cost-audit"><summary>查看订单快照{preview.recorded.match_method === "inferred" ? " · 推测匹配" : ""}</summary><OrderEvidenceSnapshot candidate={preview.recorded}/></details>}
+      {preview?.recorded && <details className="cost-audit"><summary>查看订单快照 · {matchLabel(preview.recorded)}</summary><OrderEvidenceSnapshot candidate={preview.recorded}/></details>}
       {!confirmed && !busy && !needsLogin && <button className="text-button" onClick={retry}>重新自动获取成本</button>}
       {needsDuplicateChoice && <div className="cost-candidates">{duplicateCandidates.map(candidate => <label className="cost-candidate" key={candidate.unit_id}>
         <input type="radio" name="cost-candidate" value={candidate.unit_id} checked={selected===candidate.unit_id} disabled={busy} onChange={() => setSelected(candidate.unit_id)}/>
-        {candidate.image_urls[0] && <img src={candidate.image_urls[0]} alt="订单商品图片" referrerPolicy="no-referrer"/>}
+        {candidate.image_urls[0] && validImage(candidate.image_urls[0]) && <img src={candidate.image_urls[0]} alt="订单商品图片" referrerPolicy="no-referrer"/>}
         <div><strong>{candidate.title}</strong><p>{candidate.ordered_at} · {candidate.seller} · {candidate.status}</p>
           <p>订单 {candidate.order_id} · 商品 {candidate.item_id}</p>
           <p>卡价 ¥{candidate.card_price} + 运费 ¥{candidate.shipping} = <b>¥{candidate.total_cost}</b></p>
           <p>{candidate.reasons.join("；")}</p>
-          {candidate.match_method === "inferred" && <p>推测匹配 · {(candidate.inference_warnings ?? []).join("；")}</p>}
-          <a href={candidate.source_url} target="_blank" rel="noreferrer">查看来源订单</a>
+          {candidate.match_method === "inferred" && <p>{matchLabel(candidate)} · {(candidate.inference_warnings ?? []).join("、")}</p>}
+          <OrderLink candidate={candidate}/>
         </div>
       </label>)}</div>}
       {needsDuplicateChoice && <button className="primary-button" disabled={!selected || busy} onClick={() => void confirmSelection()}>确认所选商品并录入成本</button>}
@@ -257,36 +259,82 @@ export function PurchaseCostPanel({ itemId, onClose, onRecorded, initialResult, 
     </>}
   </section></div>;
 }
+function matchLabel(candidate: CostCandidate) {
+  if (candidate.match_basis === "corroborated") return "综合匹配";
+  switch (candidate.match_method) {
+    case "image_title_correction": return "图片核验纠正卖家标题（请核对）";
+    case "multi_image_serial": return "多图限编匹配";
+    case "inferred": return "推测匹配（请核对）";
+    case "bundle_equal_split": return "打包订单按实体张数均摊";
+    case "exact": return "精确匹配";
+    default: return "已保存订单依据";
+  }
+}
+
+function validImage(url: string) {
+  return /^https:\/\/images\.cardhobby\.com\/[^?#\s\\]+$/i.test(url);
+}
+
+function OrderLink({candidate}: {candidate: CostCandidate}) {
+  // A capture may originate on an order-list page or a specific receipt.
+  const source = candidate.source_url?.match(/^https:\/\/(?:www\.)?cardhobby\.com\.cn\/order\/(?:myorders(?:\?page=\d+)?|detail\/(\d+))\/?$/i);
+  if (!source || (source[1] && source[1] !== candidate.order_id)) return null;
+  return <a href={candidate.source_url} target="_blank" rel="noreferrer">查看来源订单</a>;
+}
+
+function SnapshotImage({url}: {url: string}) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <p role="status">商品图片加载失败，已保留订单信息。</p>;
+  return <a href={url} target="_blank" rel="noreferrer">
+    <img src={url} alt="订单商品快照" referrerPolicy="no-referrer" onError={() => setFailed(true)}
+      style={{maxWidth:"min(200px, 100%)",maxHeight:280,objectFit:"contain"}}/>
+  </a>;
+}
+
 export function OrderEvidenceSnapshot({candidate}: {candidate:CostCandidate}) {
+  const warnings = [...new Set([...(candidate.inference_warnings ?? []), ...(candidate.missing ?? [])])];
+  const images = [...new Set(candidate.image_urls.filter(validImage))];
+  const captured = candidate.snapshot_at && new Date(candidate.snapshot_at);
+  const product = candidate.item_url && /^https:\/\/(?:www\.)?cardhobby\.com\.cn\/market\/item\/\d{1,40}\/?$/i.test(candidate.item_url);
   return <section className="cost-order-snapshot">
     <strong>{candidate.title}</strong>
-    <p>{candidate.match_method === "image_title_correction" ? "图片核验纠正卖家标题（请核对）" : candidate.match_method === "inferred" ? "推测匹配（请核对）" : candidate.match_method === "bundle_equal_split" ? "打包订单按实体张数均摊" : "严格匹配 / 已核验来源"} · 匹配置信度 {Math.round(Number(candidate.confidence)*100)}%</p>
-    {(candidate.inference_warnings ?? []).length > 0 && <p role="note">{candidate.inference_warnings?.join("；")}</p>}
-    <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>{candidate.image_urls.map(url=><a key={url} href={url} target="_blank" rel="noreferrer"><img src={url} alt="订单商品快照" referrerPolicy="no-referrer" style={{maxWidth:200,maxHeight:280,objectFit:"contain"}}/></a>)}</div>
-    {!candidate.image_urls.length && <p>该订单没有商品图片，标题和价格证据仍保留。</p>}
-    <p>卡价 ¥{candidate.card_price} + 分摊运费 ¥{candidate.shipping} = 总成本 ¥{candidate.total_cost}</p>
-    {candidate.shipping_basis === "owner_default" && <p role="note">顺丰到付运费按本账户指定的整单默认金额、依实物卡张数均摊；不是卡淘线上实付运费，实际到付金额尚未核实。</p>}
     <p>{candidate.ordered_at} · {candidate.seller} · {candidate.status}</p>
-    {candidate.visual_inference && <p>图片模型推测（可能有误，不代表人工核验）：{candidate.visual_inference.reasons.join("；")}</p>}
-    <p>标题、价格与图片链接按录入时保存；点击图片查看原图，远端图片失效时不影响已保存的金额与标题。</p>
-    {candidate.item_url && <a href={candidate.item_url} target="_blank" rel="noreferrer">查看卡淘商品</a>}
+    <p>订单 {candidate.order_id} · 商品 {candidate.item_id}</p>
+    <p>本卡 · 卡价 ¥{candidate.card_price} + 分摊运费 ¥{candidate.shipping} = 总成本 ¥{candidate.total_cost}</p>
+    {candidate.order_paid_total != null && <p>整单实付 ¥{candidate.order_paid_total}{candidate.order_shipping != null && ` · 整单运费 ¥${candidate.order_shipping}`}</p>}
+    {captured && Number.isFinite(captured.getTime()) && <p>快照时间 {captured.toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}（北京时间）</p>}
+    {candidate.shipping_basis === "owner_default" && <p role="note">到付运费按账户默认金额及实物卡张数均摊，实际到付金额尚未核实。</p>}
+    <p>{matchLabel(candidate)} · 匹配置信度 {Math.round(Number(candidate.confidence)*100)}%</p>
+    {candidate.reasons.length > 0 && <p>匹配依据 · {candidate.reasons.join("、")}</p>}
+    {candidate.visual_inference?.verdict === "uncertain" && <p>仅凭图片无法确定同款，匹配结果还参考了其他订单证据。</p>}
+    {warnings.length > 0 && <p role="note">待核对 · {warnings.join("、")}</p>}
+    {images.length ? <>
+      <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>{images.map(url=><SnapshotImage key={candidate.unit_id + url} url={url}/>)}</div>
+      <p>快照保留录入时的标题、价格和图片链接。商品图由卡淘提供。</p>
+    </> : <p>该订单没有可用的商品图片，标题和价格证据仍保留。</p>}
+    <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>
+      <OrderLink candidate={candidate}/>
+      {product && <a href={candidate.item_url} target="_blank" rel="noreferrer">查看卡淘商品</a>}
+    </div>
   </section>;
 }
 
 export function PurchaseCostAudit({itemId,defaultOpen=false}: {itemId:string;defaultOpen?:boolean}) {
+  return <Receipt key={itemId} itemId={itemId} defaultOpen={defaultOpen}/>;
+}
+
+function Receipt({itemId,defaultOpen}: {itemId:string;defaultOpen:boolean}) {
   const [audit,setAudit]=useState<CostAudit|null>(null);
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(true);
   useEffect(()=>{let alive=true;setAudit(null);setError("");setLoading(true);getCostAudit(itemId).then(value=>{if(alive)setAudit(value);}).catch(e=>{if(alive)setError(errorText(e));}).finally(()=>{if(alive)setLoading(false);});return()=>{alive=false;};},[itemId]);
   if(error) return <p role="alert">成本来源暂不可用：{error}</p>;
   if(!audit) return defaultOpen ? <p role="status">{loading ? "正在读取订单快照…" : "暂无卡淘订单快照；此成本可能是手工录入。"}</p> : null;
-  return <details className="cost-audit" open={defaultOpen || undefined}><summary>卡淘购入成本来源 · {audit.manual_override ? "已人工修改" : audit.evidence.match_method === "inferred" ? "推测匹配（请核对）" : audit.confirmation==="automatic" ? "自动匹配" : "用户已确认"}</summary>
-    <OrderEvidenceSnapshot candidate={audit.evidence}/>
-    <p>原始卡价 ¥{audit.card_price} · 分摊运费 ¥{audit.shipping} · 原始总成本 ¥{audit.evidence.total_cost}</p>
-    <p>订单 {audit.evidence.order_id} · 商品 {audit.evidence.item_id} · {audit.evidence.ordered_at}</p><p>{audit.evidence.reasons.join("；")}</p>
+  return <details className="cost-audit" open={defaultOpen || undefined}><summary>卡淘购入成本来源 · {audit.manual_override ? "已人工修改" : audit.evidence.match_method === "inferred" ? matchLabel(audit.evidence) : audit.confirmation==="automatic" ? "自动匹配" : "用户已确认"} · 查看订单快照</summary>
     {audit.source_changed && <p role="alert">来源订单已变化。现有成本保留，请核对退款或金额变化。</p>}
-    {audit.manual_override && <p>账本已人工调整，当前卡价 {audit.current_currency} {audit.current_price}，费用 {audit.current_shipping}；原始证据保留。</p>}
-    <a href={audit.evidence.source_url} target="_blank" rel="noreferrer">查看来源订单</a>
+    {audit.manual_override && <p>账本已人工调整，当前卡价 {audit.current_currency} {audit.current_price}，费用 {audit.current_shipping}。下方为录入时的订单快照。</p>}
+    <OrderEvidenceSnapshot candidate={audit.evidence}/>
+    {audit.manual_override && <p>原始卡价 ¥{audit.card_price} · 分摊运费 ¥{audit.shipping} · 原始总成本 ¥{audit.evidence.total_cost}</p>}
   </details>;
 }
 

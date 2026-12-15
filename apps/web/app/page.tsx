@@ -2344,7 +2344,7 @@ export default function Dashboard() {
                             onClick={() => setEditingPurchase({ id: item.id, value: purchasePrice ?? "" })}
                           >{purchasePrice === null ? "人工录入" : "修改成本"}</button>
                           {purchasePrice !== null && <button type="button" className="cost-inline-action" onDoubleClick={event=>event.stopPropagation()} onClick={()=>setCostEvidenceItemId(item.id)}>查看订单快照</button>}
-                          {recordedCost?.match_method === "inferred" && <small className="cost-secondary">推测匹配 · 请核对快照</small>}
+                          {recordedCost?.match_method === "inferred" && <small className="cost-secondary">{costLookup?.message}</small>}
                         </td>
                         <td>
                           {displayedFairValue && item.valuation_status === "succeeded" ? (

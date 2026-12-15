@@ -11,7 +11,7 @@ import card_platform.purchase_cost_service as purchase_service
 from card_platform.config import get_settings
 from card_platform.knowledge import KnowledgeResolver
 from card_platform.purchase_cost import OrderCapture, evidence_hash, score_match
-from card_platform.purchase_cost_images import PurchaseImageObserver, multi_review_eligible
+from card_platform.purchase_cost_images import ObservationPending, PurchaseImageObserver, multi_review_eligible
 from card_platform.purchase_cost_inference import inference_eligible
 from card_platform.purchase_cost_service import PurchaseCostService
 from purchase_cost_image_fixtures import paired_observation
@@ -119,11 +119,15 @@ async def test_only_units_reaching_visual_review_leave_weak_competitors(monkeypa
         assert observed == [preview[0]['unit_id']]
         assert len(weak) == (2 if competitor == 'quantity' else 1)
         assert {row['item_id'] for row in weak} == {orders[1].lines[0].item_id}
+    elif competitor == 'budget':
+        # The observer owns the per-step budget. No candidate may be dropped
+        # by the caller before it can consult the durable pair cache.
+        assert observed == [row['unit_id'] for row in preview]
+        assert result['attempted'] == 7 and not weak
     else:
         assert not observed and result['attempted'] == 0
-        assert len(weak) == (7 if competitor == 'budget' else 1)
-        assert any(row['code'] == ('image_candidate_budget_exceeded' if competitor == 'budget'
-                                   else 'target_image_missing') for row in result['issues'])
+        assert len(weak) == 1
+        assert any(row['code'] == 'target_image_missing' for row in result['issues'])
 
 
 @postgres
@@ -151,6 +155,10 @@ def test_missing_title_serial_uses_reviewed_unit_without_erasing_other_competito
     observed = []
 
     async def observe(self, card, line, order_hash):
+        if competitor == 'budget':
+            if self.remaining <= 0:
+                raise ObservationPending('pending next step')
+            self.remaining -= 1
         observed.append(line['item_id'])
         result = paired_observation(card, line, order_hash)
         if competitor == 'uncertain' and line['item_id'] != '910002':
@@ -179,13 +187,19 @@ def test_missing_title_serial_uses_reviewed_unit_without_erasing_other_competito
                                          complete=True))
         assert repeated.json()['status'] == 'skipped'
     else:
-        assert result['status'] == 'unmatched', result
         assert not detail['transactions']
         if competitor == 'budget':
-            assert not observed
-            assert any(row['code'] == 'image_candidate_budget_exceeded'
-                       for row in result['verification_issues'])
-        elif competitor in {'missing_image', 'quantity'}:
+            assert result['status'] == 'needs_confirmation'
+            assert len(observed) == 2
+            assert {row['item_id'] for row in result['candidates']} == set(observed)
+            pending = [row['item_id'] for row in result['verification_issues']
+                       if row['code'] == 'multi_photo_pending']
+            assert len(pending) == 5 and set(pending).isdisjoint(observed)
+            assert set(pending + observed) == {row.lines[0].item_id for row in orders}
+            assert not result['trace']['commit']['written']
+            return
+        assert result['status'] == 'unmatched', result
+        if competitor in {'missing_image', 'quantity'}:
             assert observed == ['910002']
             weak = [row for row in result['verification_issues']
                     if row['code'] == 'candidate_identity_incomplete']

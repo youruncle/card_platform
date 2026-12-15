@@ -27,7 +27,7 @@ from card_platform.purchase_cost_knowledge import (
     load_purchase_cost_knowledge, scoped_purchase_cost_knowledge, claim_purchase_observation_attempt,
 )
 from card_platform.purchase_cost_diagnostics import summarize_candidates
-from card_platform.purchase_cost_archive import PurchaseArchive, fingerprint
+from card_platform.purchase_cost_archive import PurchaseArchive, fingerprint, validate_gallery_binding
 from card_platform.purchase_cost_catalog import prepare_product_index, score_from_product
 from card_platform.repository import ConflictError, NotFoundError, PortfolioRepository
 from card_platform.schemas import TransactionCreate, TransactionType
@@ -45,6 +45,21 @@ def current_product_evidence(archive, line, *, paid_receipt):
     if product and product.get('requires_paid_receipt') and not paid_receipt:
         return None
     return product
+
+
+def corroborated_photos(line, decision):
+    """Persist only the reviewed item views bound to the receipt's original photo."""
+    gallery = decision.get("gallery")
+    try:
+        hashes = decision["evidence_binding"]["candidate_sha256"]
+        validate_gallery_binding(line, gallery, len(hashes))
+        roles = {p["index"]: p["role"] for p in decision["observations"]["photos"]}
+        if set(roles) != set(range(len(hashes))) or not {"front", "back"} <= set(roles.values()):
+            return []
+        return [url for i, url in enumerate(gallery["image_urls"])
+                if roles[i] in {"front", "back", "detail"}]
+    except (KeyError, TypeError, ValueError):
+        return []
 
 
 def product_evidence_needed(archive, card, line, match, knowledge):
@@ -351,6 +366,23 @@ class PurchaseCostService:
                 continue
             provenance = purchase_source_conflicts(card, line)
             reasons = match["conflicts"] + unit["errors"] + provenance
+            snapshot_images = line["image_urls"]
+            if match.get("match_basis") == "corroborated":
+                # The visual verdict can fill gaps in a listing, never gaps in
+                # the receipt. Recheck here on both preview and locked commit.
+                if (order["status"] not in {"已完成", "完成"} or order.get("paid_total") is None
+                        or order.get("shipping_basis", "order") != "order"
+                        or order.get("shipping_method", "prepaid") != "prepaid"):
+                    reasons.append("综合匹配需要已完成订单的实付金额和实际运费")
+                snapshot_images = corroborated_photos(line, match.get("visual_inference") or {})
+                if not snapshot_images or not order.get("fetched_at"):
+                    reasons.append("综合匹配缺少订单快照依据")
+                match = {
+                    **match,
+                    "snapshot_at": order.get("fetched_at"),
+                    "order_paid_total": order.get("paid_total"),
+                    "order_shipping": order.get("shipping"),
+                }
             if not unit["bundle_index"] and unit["assigned_child"]:
                 reasons.append("整包已有单卡分摊成本，不能重复分配整包")
             if unit["assigned_item"] and not (refresh and str(unit["assigned_item"]) == str(item_id)):
@@ -378,7 +410,7 @@ class PurchaseCostService:
                     item_id=unit["item_id"],
                     unit_index=unit["unit_index"],
                     title=unit["title"],
-                    image_urls=line["image_urls"],
+                    image_urls=snapshot_images,
                     source_url=order["source_url"],
                     item_url=line["item_url"],
                     card_price=str(unit["unit_price"]),

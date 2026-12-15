@@ -150,6 +150,35 @@ _REFRACTOR_PREFIX = re.compile(
 _GENERIC_FINISH_WORDS = _PLAIN_REFRACTORS | {"parallel", "holiday", "winter"}
 
 
+_BARE_FINISHES = {
+    alias: aliases
+    for name, aliases in _SPECIFIC_PARALLEL_TECHNOLOGIES.items()
+    if name not in {"prizm", "mosaic"}  # also product names
+    for alias in aliases
+}
+_FINISH_COLOR_EN = rf"(?<![a-z0-9])(?:{'|'.join(_PARALLEL_COLORS)}|white|yellow)(?![a-z0-9])"
+_FINISH_COLOR_CN = rf"[{''.join(_PARALLEL_COLORS.values())}白黄]色?"
+
+
+def _colored_finish(text: str, target: object) -> bool:
+    """Bind a colour to the named finish, preserving token boundaries in team names."""
+    label = re.sub(r" (?:prizm|parallel)$", "", normalize_text(target))
+    aliases = _BARE_FINISHES.get(label)
+    if not aliases:
+        return False
+    title = normalize_text(text)
+    for alias in aliases:
+        finish = rf"(?<![a-z0-9]){alias}(?![a-z0-9])" if alias.isascii() else alias
+        if re.search(
+            rf"(?:{_FINISH_COLOR_EN}\s*(?:(?:prizm|parallel|refractor) )?"
+            rf"|{_FINISH_COLOR_CN}|(?<![一-鿿]){_FINISH_COLOR_CN} ){finish}"
+            rf"|{finish}\s*(?:{_FINISH_COLOR_EN}|{_FINISH_COLOR_CN}(?=折| |$))",
+            title,
+        ):
+            return True
+    return False
+
+
 def _qualified_refractor(text: str, product_name: object) -> bool:
     # Bind the modifier to the finish. A colour elsewhere in the player's
     # team or a product word such as Holiday does not qualify a generic finish.
@@ -182,7 +211,7 @@ def parallel_title_has_conflicting_specificity(
     *,
     product_name: object = None,
 ) -> bool:
-    """Detect a longer same-colour parallel that a short alias must not absorb.
+    """Detect a longer parallel that a short colour or finish alias must not absorb.
 
     Marketplace titles routinely contain both a colour and a named technology.
     A plain ``Blue`` identity is therefore not enough to accept ``Blue Ice`` or
@@ -194,7 +223,7 @@ def parallel_title_has_conflicting_specificity(
         return True
     target_color = _parallel_color(target)
     if target_color is None:
-        return False
+        return _colored_finish(text, target)
     english, chinese = target_color
     normalized_title = normalize_text(text)
     original_title = str(text or "").casefold()
@@ -236,7 +265,7 @@ def parallel_matches_title(
     *,
     product_name: object = None,
 ) -> bool:
-    """Match a parallel only after ruling out a more specific same-colour name."""
+    """Match a parallel only after ruling out a more specific name."""
     if not normalize_text(target):
         return False
     if parallel_title_has_conflicting_specificity(text, target, aliases, product_name=product_name):

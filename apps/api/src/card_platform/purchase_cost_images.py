@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from decimal import Decimal
 from urllib.parse import urlsplit
 from typing import Literal
 from pydantic import BaseModel, Field, ConfigDict, TypeAdapter
@@ -795,7 +796,7 @@ def multi_review_eligible(card, match):
     from card_platform.purchase_cost_inference import SOFT_MISSING, TITLE_CORRECTION_CONFLICTS, title_correction_eligible
     from card_platform.domain.sketch_identity import is_sketch_card
 
-    product_review = match.get('review_evidence', {}).get('source') in {'independent_product_images', 'legacy_field_rebuild'}
+    product_review = (match.get('review_evidence') or {}).get('source') in {'independent_product_images', 'legacy_field_rebuild'}
     title_review = product_review and title_correction_eligible(card, match)
     return (
         not match["automatic"]
@@ -809,6 +810,99 @@ def multi_review_eligible(card, match):
         and set(match["missing"]) <= SOFT_MISSING | {"球员", "限编"}
         and (product_review or title_review or "产品一致" in match["reasons"] or "Insert 一致" in match["reasons"])
     )
+
+
+def _paired_printed_identity(card, observation, decision):
+    """Require distinct bound views and visible identity fields on each card back."""
+    from card_platform.domain.product_identity import product_matches_title
+
+    binding = decision["evidence_binding"]
+    gallery = decision.get("gallery")
+    roles = {p.index: p.role for p in observation.photos}
+    urls = gallery.get("image_urls") if isinstance(gallery, dict) else None
+    if (len(set(binding["target_sha256"])) != 2
+            or not isinstance(urls, list) or len(urls) != len(roles)
+            or not all(image_url_allowed(url) for url in urls)
+            or binding.get("gallery_sha256") != digest(gallery)):
+        return False
+    faces = {
+        side: {binding["candidate_sha256"][i] for i, role in roles.items() if role == side}
+        for side in ("front", "back")
+    }
+    if not faces["front"] or not faces["back"] or faces["front"] & faces["back"]:
+        return False
+
+    player = field_key(card["player_name"])
+    number = printed_key("card_number", str(card["card_number"]))
+    signed = card.get("is_autograph") is True
+    for fields, views in (
+        (printed_fields(observation.target_fields, {}, 2, target=True), {0: "front", 1: "back"}),
+        (printed_fields(observation.candidate_fields, roles, len(roles)), roles),
+    ):
+        def values(kind):
+            return {printed_key(kind, f.value) for f in fields if f.kind == kind}
+
+        products = {f.value for f in fields if f.kind == "product"}
+        if (not any(views[f.photo] == "back" and f.kind in {"product", "card_number", "serial"}
+                    for f in fields)
+                or values("player") != {player} or values("card_number") != {number}
+                or values("autograph") != ({player} if signed else set())
+                or len(products) != 1
+                or not product_matches_title(next(iter(products)), card.get("product_name"))):
+            return False
+        if signed and not any(f.kind == "autograph" and re.search(
+                r"\b(?:certified autograph|authentic signature)\b|签名认证|签字认证", f.text, re.I)
+                for f in fields):
+            return False
+    return True
+
+
+def _corroborated_serial(card, match, decision, checked, observation, front):
+    """Combine a bound second front with a complete printed pair, never a score alone."""
+    from card_platform.purchase_cost_inference import inference_eligible
+
+    if (checked.get("physical_anchor") != "serial" or checked.get("identity_suggestions")
+            or not inference_eligible(card, match)
+            or not {"球员姓名或知识库别名一致", "产品一致"} <= set(match["reasons"])
+            or any(card.get(k) for k in ("is_patch", "is_memorabilia", "is_redemption"))
+            or not all(card.get(k) for k in ("serial_number", "serial_total", "card_number", "player_name"))
+            or card.get("is_numbered") is False
+            or card.get("print_run") not in (None, card["serial_total"])
+            or observation.finish_match != "same"
+            or observation.finish_basis not in {"fixed_pattern", "printed_mark"}
+            or front is None or not front.has_matching_front_evidence()):
+        return None
+
+    signed = card.get("is_autograph") is True
+    # A certified signature still needs the full independent finish check.
+    # Ordinary cards may supplement just the confidence shortfall. No scope,
+    # repair, version, or physical identity uncertainty can be waived here.
+    if signed:
+        if (not front.establishes_same() or decision.get("verdict") != "same"
+                or decision.get("reasons") != ["paired_multi_photo_observation"]):
+            return None
+    elif (front.confidence < Decimal(".85") or decision.get("verdict") != "uncertain"
+          or decision.get("reasons") != ["paired_multi_photo_observation", "independent_finish_unconfirmed"]):
+        return None
+
+    if not _paired_printed_identity(card, observation, decision):
+        return None
+
+    return {
+        **match, "automatic": True, "missing": [], "match_method": "inferred",
+        "match_basis": "corroborated", "confidence": str(min(front.confidence, Decimal(".89"))),
+        "seller_title_missing": match["missing"], "seller_title_conflicts": [],
+        "visual_inference": decision,
+        "reasons": [
+            *match["reasons"], "实卡和订单正反面的人物、产品、卡号及完整流水号一致",
+            "独立核图的版式、选图、固定颜色和纹理一致",
+            *(["两边的签字人信息与实卡人物一致"] if signed else []),
+        ],
+        "inference_warnings": [
+            *match.get("soft_differences", []), *match["missing"],
+            "按多项证据综合推测匹配，请查看订单快照核对",
+        ],
+    }
 
 
 def apply_multi_observation(card, match, decision):
@@ -887,9 +981,10 @@ def apply_multi_observation(card, match, decision):
             == {printed_key(kind, f.value) for f in rows[1]}
         )
 
-    from card_platform.domain.independent_finish import independent_finish_is_current
+    from card_platform.domain.independent_finish import current_independent_finish
 
-    independent = independent_finish_is_current(decision.get("independent_confirmation"), binding)
+    front = current_independent_finish(decision.get("independent_confirmation"), binding)
+    independent = front is not None and front.establishes_same()
     soft_compatible = (
         paired_field("card_number")
         and (inference_eligible(card, match) or (
@@ -914,7 +1009,8 @@ def apply_multi_observation(card, match, decision):
         or checked["verdict"] != "same"
         or (checked["physical_anchor"] != "serial" and not soft_compatible))
     ):
-        return {**match, "visual_inference": decision}
+        corroborated = _corroborated_serial(card, match, decision, checked, observation, front)
+        return corroborated or {**match, "visual_inference": decision}
     if similarity:
         decision = {**decision, **checked, "rule_reclassified_from": decision.get("verdict"),
                     "prior_reasons": decision.get("reasons", []), "confidence": "0.85"}
