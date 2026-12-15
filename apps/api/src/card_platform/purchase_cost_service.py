@@ -54,6 +54,7 @@ from card_platform.purchase_cost_knowledge import (
     load_purchase_cost_knowledge,
     scoped_purchase_cost_knowledge,
 )
+from card_platform.purchase_cost_rival import different_back_number, reviewable_rivals
 from card_platform.purchase_cost_search import build_purchase_cost_search_plan
 from card_platform.purchase_cost_visual import (
     load_purchase_visual_reviews,
@@ -1022,6 +1023,12 @@ class PurchaseCostService:
                     unresolved.append({'unit_id': str(unit),'order_id': order.external_order_id,
                                            'item_id': line['item_id'],'code': 'candidate_identity_incomplete'})
         candidates = list({row['unit_id']: row for row in candidates}.values())
+        rivals = []
+        if candidates and weak_identities:
+            rivals = reviewable_rivals(
+                card, preview['candidates'], weak_identities, candidates, orders, unassigned,
+            )
+            candidates.extend(rivals)
         if candidates or pending_orders:
             # A visual field (or its retry) must account for weak recalled
             # identities too. Leave the existing pure text matching policy alone.
@@ -1067,7 +1074,22 @@ class PurchaseCostService:
                                             field_refs(candidates,unresolved))
                 return {'attempted': 0,'issues': unresolved}
             return await self.observe_legacy_title_field(conn,owner_id,item_id,card,candidates,unresolved,fresh_ids)
-        return await self.observe_purchase_field(conn,owner_id,item_id,card,candidates,unresolved)
+        result = await self.observe_purchase_field(conn,owner_id,item_id,card,candidates,unresolved)
+        # A cold lookup may first establish a lead on this step. Let the worker
+        # continue once for newly reviewable rivals, never spin on an unknown.
+        if (not rivals and weak_identities
+                and any(o['verdict'] == 'same' for o in result.get('observations', []))
+                and {i['code'] for i in result['issues']} == {'candidate_identity_incomplete'}):
+            updated = await self.candidates(conn,owner_id,item_id,refresh=refresh,
+                                            order_scope=fresh_ids,ignore_field_gate=True)
+            follow_up = reviewable_rivals(
+                card, updated['candidates'], weak_identities, candidates, orders, unassigned,
+            )
+            if follow_up:
+                result['issues'].extend({'order_id': row['order_id'], 'item_id': row['item_id'],
+                                         'code': 'multi_photo_pending'} for row in follow_up)
+                result['untried_candidates'] = len(follow_up)
+        return result
 
     async def observe_legacy_title_field(self, conn, owner_id, item_id, card, candidates, unresolved, fresh_ids):
         try:
@@ -1152,6 +1174,13 @@ class PurchaseCostService:
             try:
                 async with asyncio.timeout(90):
                     evidence = await observer.observe(card,row,row['evidence_hash'])
+                if row.get('rejection_only'):
+                    # Only the owner-scoped pair cache may retain this observation.
+                    # Never persist a weak listing as a selectable positive inference.
+                    if not different_back_number(card, row, evidence):
+                        issues.append({'order_id': row['order_id'], 'item_id': row['item_id'],
+                                       'code': 'candidate_identity_incomplete'})
+                    continue
                 match = apply_inference(card,row,evidence)
                 normalized = match.get('visual_inference') or {}
                 if (evidence.get('source') == 'purchase_multi_image'
