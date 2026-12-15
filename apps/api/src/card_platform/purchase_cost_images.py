@@ -894,6 +894,25 @@ class ObservationPending(Exception):
     """The complete field remains blocked until another bounded step runs."""
 
 
+CATALOG_CONFLICTS = {"产品或子系列冲突", "Insert 冲突"}
+PRODUCT_EVIDENCE_TITLE_ANCHORS = {"球员姓名或知识库别名一致", "品牌一致", "限编分子与总数一致"}
+
+
+def catalog_review_eligible(card, match):
+    """A narrowly recalled numbered listing can earn a transcription, never a vote."""
+    from card_platform.purchase_cost_inference import SOFT_MISSING
+
+    return (
+        bool(match["conflicts"]) and set(match["conflicts"]) <= CATALOG_CONFLICTS
+        and PRODUCT_EVIDENCE_TITLE_ANCHORS | {"年份一致"} <= set(match["reasons"])
+        and set(match["missing"]) <= SOFT_MISSING
+        and all(card.get(k) for k in ("serial_number", "serial_total", "player_name",
+                                       "product_name", "card_number"))
+        and card.get("is_numbered") is not False
+        and card.get("print_run") in (None, card["serial_total"])
+    )
+
+
 def multi_review_eligible(card, match):
     from card_platform.domain.sketch_identity import is_sketch_card
     from card_platform.purchase_cost_inference import (
@@ -912,7 +931,7 @@ def multi_review_eligible(card, match):
             "grade_company", "grade_value", "grade_cert_number", "is_redemption",
             "is_autograph", "is_memorabilia", "is_patch"))
         and set(match["conflicts"]) <= (TITLE_CORRECTION_CONFLICTS | {"平行颜色冲突"}
-            | ({'产品或子系列冲突', 'Insert 冲突'} if product_review else set()))
+            | (CATALOG_CONFLICTS if product_review else set()))
         and set(match["missing"]) <= SOFT_MISSING | {"球员", "限编"}
         and (product_review or title_review or "产品一致" in match["reasons"] or "Insert 一致" in match["reasons"])
     )
@@ -963,12 +982,84 @@ def _paired_printed_identity(card, observation, decision):
     return True
 
 
+def _catalog_prints_agree(card, match, decision, observation):
+    """Compare literal print in three reads using the very same receipt gallery."""
+    from card_platform.domain.season import explicit_seasons
+    from card_platform.purchase_cost_catalog import CONTRACT, validate_product
+
+    product = match.get("product_evidence") or {}
+    binding = product.get("binding") or {}
+    hashes = decision["evidence_binding"]["candidate_sha256"]
+    review = match.get("review_evidence") or {}
+    if (review.get("source") != "independent_product_images"
+            or "产品一致" not in review.get("core_agreement", [])
+            or product.get("cost_authorized") is not False
+            or binding.get("contract") != CONTRACT
+            or binding.get("item_id") != match["item_id"]
+            or binding.get("item_url") != match.get("item_url")
+            or binding.get("image_hashes") != hashes):
+        return False
+    try:
+        record = validate_product(product.get("observations"), len(hashes))
+    except (TypeError, ValueError):
+        return False
+    roles = {p.index: p.role for p in observation.photos}
+    if not record.single_card or {p.index: p.role for p in record.photos} != roles:
+        return False
+
+    insert = field_key(card.get("insert_name") or "")
+    if "Insert 冲突" in match["conflicts"] and (not insert or "Insert 一致" not in review["core_agreement"]):
+        return False
+    start, end = card.get("season_start"), card.get("season_end")
+    serial = (int(card["serial_number"]), int(card["serial_total"]))
+    expected = {
+        "player": {field_key(card["player_name"])},
+        "card_number": {printed_key("card_number", str(card["card_number"]))},
+        "insert": {insert} if insert else set(),
+    }
+    allowed = {
+        "brand": {field_key(card.get("brand_name") or ""), field_key(card["product_name"])},
+        "parallel": {field_key(card.get("parallel_name") or "")},
+        "edition": {str(serial[1])},
+        "season": {printed_key("season", f"{start}-{end}" if end and end != start else str(start))},
+    }
+    products = set()
+    for raw, target in (
+        (record.fields, False), (observation.target_fields, True), (observation.candidate_fields, False),
+    ):
+        if any(f.origin == "grading_label" or f.kind in {"grade", "grade_cert", "autograph"} for f in raw):
+            return False
+        fields = printed_fields(raw, roles, 2 if target else len(hashes), target=target)
+        seen = {}
+        for f in fields:
+            key = printed_key(f.kind, f.value)
+            seen.setdefault(f.kind, set()).add(key)
+            if f.kind in allowed and key not in allowed[f.kind]:
+                return False
+            if (f.kind in {*expected, *allowed, "product"} and printed_key(f.kind, f.text) != key
+                    and (f.kind != "season" or explicit_seasons(f.text) != {(start, end)})):
+                return False
+            if f.kind == "serial" and (_serial(f.value) != serial or _serial(f.text) != serial):
+                return False
+            if f.kind == "product":
+                products.add(key)
+            if f.kind in {"product", "season"}:
+                years = set(re.findall(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])", f.text))
+                if (years and (str(start) not in years or years - {str(start), str(end)})) or (
+                        explicit_seasons(f.text) - {(start, end)}):
+                    return False
+        if (not {"serial", "product"} <= seen.keys() or len(products) != 1
+                or any(seen.get(k, set()) != values for k, values in expected.items())):
+            return False
+    return True
+
+
 def _corroborated_serial(card, match, decision, checked, observation, front):
     """Combine a bound second front with a complete printed pair, never a score alone."""
     from card_platform.purchase_cost_inference import inference_eligible
 
+    catalog = bool(CATALOG_CONFLICTS.intersection(match["conflicts"]))
     if (checked.get("physical_anchor") != "serial" or checked.get("identity_suggestions")
-            or not inference_eligible(card, match)
             or not {"球员姓名或知识库别名一致", "产品一致"} <= set(match["reasons"])
             or any(card.get(k) for k in ("is_patch", "is_memorabilia", "is_redemption"))
             or not all(card.get(k) for k in ("serial_number", "serial_total", "card_number", "player_name"))
@@ -976,18 +1067,28 @@ def _corroborated_serial(card, match, decision, checked, observation, front):
             or card.get("print_run") not in (None, card["serial_total"])
             or observation.finish_match != "same"
             or observation.finish_basis not in {"fixed_pattern", "printed_mark"}
-            or front is None or not front.has_matching_front_evidence()):
+            or front is None):
         return None
 
     signed = card.get("is_autograph") is True
-    # A certified signature still needs the full independent finish check.
-    # Ordinary cards may supplement just the confidence shortfall. No scope,
-    # repair, version, or physical identity uncertainty can be waived here.
-    if signed:
+    unknown_texture = False
+    if catalog:
+        if (not catalog_review_eligible(card, match) or not multi_review_eligible(card, match)
+                or _texture_front(observation, match, decision.get("gallery"), decision["evidence_binding"]) is None
+                or not _catalog_prints_agree(card, match, decision, observation)):
+            return None
+        # Texture can be unreadable on one front only with a corroborated
+        # printed identity, a matching listing parallel and positive primary finish.
+        unknown_texture = (front.matches_except_unknown_texture() and front.confidence >= Decimal(".70")
+                           and "平行一致" in match["reasons"] and bool(card.get("parallel_name")))
+    elif not inference_eligible(card, match) or not front.has_matching_front_evidence():
+        return None
+
+    if signed or (catalog and not unknown_texture):
         if (not front.establishes_same() or decision.get("verdict") != "same"
                 or decision.get("reasons") != ["paired_multi_photo_observation"]):
             return None
-    elif (front.confidence < Decimal(".85") or decision.get("verdict") != "uncertain"
+    elif ((not catalog and front.confidence < Decimal(".85")) or decision.get("verdict") != "uncertain"
           or decision.get("reasons") != ["paired_multi_photo_observation", "independent_finish_unconfirmed"]):
         return None
 
@@ -997,15 +1098,18 @@ def _corroborated_serial(card, match, decision, checked, observation, front):
     return {
         **match, "automatic": True, "missing": [], "match_method": "inferred",
         "match_basis": "corroborated", "confidence": str(min(front.confidence, Decimal(".89"))),
-        "seller_title_missing": match["missing"], "seller_title_conflicts": [],
+        "conflicts": [], "seller_title_missing": match["missing"], "seller_title_conflicts": match["conflicts"],
         "visual_inference": decision,
         "reasons": [
             *match["reasons"], "实卡和订单正反面的人物、产品、卡号及完整流水号一致",
-            "独立核图的版式、选图、固定颜色和纹理一致",
+            "独立核图的版式、选图和固定颜色一致" if unknown_texture else "独立核图的版式、选图、固定颜色和纹理一致",
+            *(["订单商品图独立转录与双方印刷身份一致，保留卖家标题差异"] if catalog else []),
             *(["两边的签字人信息与实卡人物一致"] if signed else []),
         ],
         "inference_warnings": [
             *match.get("soft_differences", []), *match["missing"],
+            *match["conflicts"],
+            *(["独立正面核图未确认纹理，依据印刷身份、流水号及其他可见特征推测"] if unknown_texture else []),
             "按多项证据综合推测匹配，请查看订单快照核对",
         ],
     }
@@ -1115,7 +1219,9 @@ def apply_multi_observation(card, match, decision):
             and set(decision["reasons"]) <= {
                 "fixed_finish_evidence_required", "independent_finish_unconfirmed"}))
     )
-    if (
+    numbered_catalog = (any(card.get(k) for k in ("is_numbered", "serial_number", "serial_total"))
+                        and CATALOG_CONFLICTS.intersection(match["conflicts"]))
+    if numbered_catalog or (
         not similarity and (not independent
         or decision.get("verdict") != "same"
         or not multi_review_eligible(card, match)

@@ -127,6 +127,11 @@ class IndependentFinishObservation(BaseModel):
         return (self.verdict == "same" and self.fixed_color_match == self.texture_match == "same"
                 and self._same_visible_artwork())
 
+    def matches_except_unknown_texture(self) -> bool:
+        """Visible agreement for corroboration only. Never a standalone finish verdict."""
+        return (self.verdict == "uncertain" and self.texture_match == "unknown"
+                and self.fixed_color_match == "same" and self._same_visible_artwork())
+
     def establishes_different_texture(self) -> bool:
         """Reject a fixed pattern difference only with two comparable printed fronts."""
         left, right = self.target.fixed_surface_pattern, self.candidate.fixed_surface_pattern

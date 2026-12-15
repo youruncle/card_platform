@@ -34,7 +34,12 @@ from card_platform.purchase_cost_archive import (
 from card_platform.purchase_cost_bundle import bundle_match, same_bundle_layout
 from card_platform.purchase_cost_catalog import prepare_product_index, score_from_product
 from card_platform.purchase_cost_diagnostics import summarize_candidates
-from card_platform.purchase_cost_images import multi_review_eligible
+from card_platform.purchase_cost_images import (
+    CATALOG_CONFLICTS,
+    PRODUCT_EVIDENCE_TITLE_ANCHORS,
+    catalog_review_eligible,
+    multi_review_eligible,
+)
 from card_platform.purchase_cost_inference import (
     SOFT_MISSING,
     TITLE_CORRECTION_CONFLICTS,
@@ -58,9 +63,6 @@ from card_platform.schemas import TransactionCreate, TransactionType
 
 logger = logging.getLogger(__name__)
 FIELD_GATE_KEY = hashlib.sha256(b'purchase-cost-candidate-field-v1').hexdigest()
-PRODUCT_EVIDENCE_TITLE_ANCHORS = {
-    '球员姓名或知识库别名一致', '品牌一致', '限编分子与总数一致',
-}
 PRODUCT_EVIDENCE_RETRY_SECONDS = 300
 
 
@@ -97,13 +99,16 @@ def corroborated_photos(line, decision):
 
 
 def product_evidence_needed(archive, card, line, match, knowledge):
-    if (match['automatic'] or not match['recalled'] or match['conflicts']
-            or '产品' not in match['missing']
+    if (match['automatic'] or not match['recalled']
             or is_sketch_card(card.get('insert_name'))
             or any(card.get(key) for key in (
                 'grade_company', 'grade_value', 'grade_cert_number', 'is_redemption',
                 'is_autograph', 'is_memorabilia', 'is_patch',
             ))):
+        return False
+    if match['conflicts']:
+        return catalog_review_eligible(card, match)
+    if '产品' not in match['missing']:
         return False
     if (PRODUCT_EVIDENCE_TITLE_ANCHORS <= set(match['reasons'])
             and set(match['missing']) <= SOFT_MISSING):
@@ -396,6 +401,7 @@ class PurchaseCostService:
                 match = score_from_product(card, line, knowledge, product, visual_evidence=visual, scorer=score_match)
                 # Re-bind the gallery against the actual receipt on preview and locked commit.
                 context = {'item_id': line["item_id"], 'evidence_hash': unit["evidence_hash"],
+                               'product_evidence': product,
                                'item_url': line.get("item_url"), 'image_urls': line.get("image_urls"),
                                'quantity': line.get("quantity", 1)}
                 match = apply_inference(card, {**match, **context}, decision)
@@ -965,8 +971,11 @@ class PurchaseCostService:
                        for row in preview['candidates']):
                     continue
                 review_unit = unit or (review_units.get(ref) if review_only else None)
+                catalog = catalog_review_eligible(card, match)
+                completed = paid_receipt and order.status in {'已完成', '完成'} and order.shipping_method == 'prepaid'
                 if (product is None and has_target_pair and unassigned.get(ref) == order_hash
                         and paid_receipt
+                        and (not catalog or completed)
                         and line['quantity'] == 1 and line['image_urls']
                         and not multi_review_eligible(card, match) and not title_correction_eligible(card, match)
                         and not purchase_source_conflicts(card, line)
@@ -997,12 +1006,14 @@ class PurchaseCostService:
                         and (multi_review_eligible(card, match) or title_correction_eligible(card, match) or ref in rebuilt_refs)):
                     candidates.append(dict(unit_id=str(review_unit), evidence_hash=order_hash,
                                            order_id=order.external_order_id, **line, **match,
-                                           field_review_only=bool(review_only)))
+                                           product_evidence=product, field_review_only=bool(review_only)))
                 elif unit and title_correction_eligible(card, match):
                     unresolved.append({'order_id': order.external_order_id,'item_id': line['item_id'],'code': 'unsupported_product_candidate'})
-                elif (unit and ref in pending_refs and not match['automatic']
-                      and set(match['conflicts']) <= TITLE_CORRECTION_CONFLICTS
-                      and not inference_eligible(card,match)):
+                elif (unit and not match['automatic'] and not inference_eligible(card,match)
+                      and ((ref in pending_refs
+                            and set(match['conflicts']) <= TITLE_CORRECTION_CONFLICTS | CATALOG_CONFLICTS)
+                           or (catalog and completed and ref in unassigned
+                               and not purchase_source_conflicts(card, line)))):
                     # A former suspect cannot disappear simply by losing its
                     # product/name metadata on a later capture.
                     unresolved.append({'unit_id': str(unit),'order_id': order.external_order_id,
