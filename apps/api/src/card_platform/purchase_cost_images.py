@@ -913,6 +913,112 @@ def catalog_review_eligible(card, match):
     )
 
 
+# Purchase review only. Do not reorder arbitrary product words or turn
+# a franchise/character into a global product alias. Each release requires
+# both its printed imprint and the complete localized name in the listing.
+_LICENSED_RELEASES = {
+    ("topps", label): ("topps chrome", "deadpool wolverine", "死侍与金刚狼", "marvel")
+    for label in ("chrome deadpool", "deadpool chrome")
+}
+
+
+def licensed_release_for_review(card, match):
+    from card_platform.domain.product_identity import normalize_product_text
+
+    if (match["conflicts"] != ["产品或子系列冲突"] or not match.get("title")
+            or not match["recalled"] or match["automatic"]
+            or not {"球员姓名或知识库别名一致", "年份一致", "品牌一致"} <= set(match["reasons"])
+            or set(match["missing"]) - {"库存未确认平行"}
+            or not all(card.get(k) for k in ("card_number", "season_start", "player_name"))
+            or any(card.get(k) for k in ("set_name", "insert_name", "parallel_name", "is_numbered",
+                "serial_number", "serial_total", "print_run", "is_autograph", "is_patch", "is_memorabilia",
+                "is_redemption", "grade_company", "grade_value", "grade_cert_number"))):
+        return None
+    release = _LICENSED_RELEASES.get((normalize_product_text(card.get("brand_name")),
+                                     normalize_product_text(card.get("product_name"))))
+    if not release:
+        return None
+    imprint, _, localized, _ = release
+    title = normalize_product_text(match["title"])
+    if (localized not in title.split() or f" {imprint} " not in f" {title} "
+            or set(re.findall(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])", title)) != {str(card["season_start"])}):
+        return None
+    return release
+
+
+def _release_pair(card, match, decision, checked, observation, release):
+    """Bind the front imprint and caption to the same release and number on both backs."""
+    from card_platform.domain.product_identity import normalize_product_text
+
+    binding = decision["evidence_binding"]
+    if (not checked.get("similarity_inferred") or checked.get("identity_suggestions")
+            or decision.get("verdict") != "same" or decision.get("reasons") != ["paired_identity_similarity"]
+            or observation.finish_match != "same" or len(observation.finish_detail.strip()) < 16
+            or observation.finish_basis not in {"fixed_pattern", "printed_mark"}
+            or _texture_front(observation, match, decision.get("gallery"), binding) is None):
+        return None
+
+    imprint, product, localized, franchise = release
+    roles = {p.index: p.role for p in observation.photos}
+    number = printed_key("card_number", str(card["card_number"]))
+    captions = set()
+    for raw, sides in ((observation.target_fields, {0: "front", 1: "back"}),
+                       (observation.candidate_fields, roles)):
+        if any(f.origin == "grading_label" or f.kind in {"grade", "grade_cert", "autograph",
+                "insert", "serial", "edition", "parallel"} for f in raw):
+            return None
+        seen = set()
+        for f in printed_fields(raw, sides, len(sides)):
+            if f.kind == "season":
+                if {f.value.strip(), f.text.strip()} != {str(card["season_start"])}:
+                    return None
+                continue
+            if f.kind not in {"brand", "product", "card_number", "player"}:
+                return None
+            if sides[f.photo] != ("front" if f.kind in {"brand", "player"} else "back"):
+                return None
+            if f.kind == "player":
+                player = normalize_product_text(card["player_name"])
+                caption = normalize_product_text(f.text)
+                if (normalize_product_text(f.value) != player or f" {player} " not in f" {caption} "):
+                    return None
+                captions.add(caption)
+            elif f.kind == "card_number":
+                if {printed_key(f.kind, v) for v in (f.value, f.text)} != {number}:
+                    return None
+            elif {normalize_product_text(v) for v in (f.value, f.text)} != {
+                    product if f.kind == "product" else imprint}:
+                return None
+            seen.add(f.kind)
+        if seen != {"brand", "product", "card_number", "player"}:
+            return None
+    # A second set or edition in the title is not explained by the translation.
+    title = normalize_product_text(match["title"])
+    if len(captions) != 1:
+        return None
+    caption = next(iter(captions))
+    if f" {caption} " not in f" {title} ":
+        return None
+    # Bound seller prose to familiar finish/condition labels. A localized
+    # caption may follow the matching printed caption, never substitute for it.
+    terms = set(f"{imprint} {product} {franchise} {caption} {localized}".split())
+    terms.update({"棱镜折", "折射", "银折", "收藏必备", "不保卡品", "品相如图", "微瑕如图"})
+    tail = title.partition(caption)[2].strip().split()
+    if (caption != player and tail and tail[0].startswith(tuple(localized.split("与")))
+            and not re.search(r"非|不|仿|复|印|无|假|版", tail[0])):
+        terms.add(tail[0])
+    if any(not token.isdecimal() and token not in terms for token in title.split()):
+        return None
+    return {
+        **match, "automatic": True, "conflicts": [], "missing": [], "match_method": "inferred",
+        "match_basis": "corroborated", "confidence": "0.85", "visual_inference": decision,
+        "seller_title_conflicts": match["conflicts"], "seller_title_missing": match["missing"],
+        "reasons": [*match["reasons"], "双方正面厂牌、主体和固定图案一致，背面系列全称及卡号一致"],
+        "inference_warnings": [*match["conflicts"], *match["missing"], *match.get("soft_differences", []),
+                               "卖家使用译名或不同产品词序，按同版推测匹配，未证实同一实物"],
+    }
+
+
 def multi_review_eligible(card, match):
     from card_platform.domain.sketch_identity import is_sketch_card
     from card_platform.purchase_cost_inference import (
@@ -921,6 +1027,8 @@ def multi_review_eligible(card, match):
         title_correction_eligible,
     )
 
+    if licensed_release_for_review(card, match):
+        return True
     product_review = (match.get('review_evidence') or {}).get('source') in {'independent_product_images', 'legacy_field_rebuild'}
     title_review = product_review and title_correction_eligible(card, match)
     return (
@@ -1219,6 +1327,10 @@ def apply_multi_observation(card, match, decision):
             and set(decision["reasons"]) <= {
                 "fixed_finish_evidence_required", "independent_finish_unconfirmed"}))
     )
+    release = licensed_release_for_review(card, match)
+    if release:
+        return (_release_pair(card, match, decision, checked, observation, release)
+                or {**match, "visual_inference": decision})
     numbered_catalog = (any(card.get(k) for k in ("is_numbered", "serial_number", "serial_total"))
                         and CATALOG_CONFLICTS.intersection(match["conflicts"]))
     if numbered_catalog or (

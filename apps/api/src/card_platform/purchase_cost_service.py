@@ -38,6 +38,7 @@ from card_platform.purchase_cost_images import (
     CATALOG_CONFLICTS,
     PRODUCT_EVIDENCE_TITLE_ANCHORS,
     catalog_review_eligible,
+    licensed_release_for_review,
     multi_review_eligible,
 )
 from card_platform.purchase_cost_inference import (
@@ -401,7 +402,7 @@ class PurchaseCostService:
                 match = score_from_product(card, line, knowledge, product, visual_evidence=visual, scorer=score_match)
                 # Re-bind the gallery against the actual receipt on preview and locked commit.
                 context = {'item_id': line["item_id"], 'evidence_hash': unit["evidence_hash"],
-                               'product_evidence': product,
+                               'product_evidence': product, 'title': line['title'],
                                'item_url': line.get("item_url"), 'image_urls': line.get("image_urls"),
                                'quantity': line.get("quantity", 1)}
                 match = apply_inference(card, {**match, **context}, decision)
@@ -971,7 +972,8 @@ class PurchaseCostService:
                        for row in preview['candidates']):
                     continue
                 review_unit = unit or (review_units.get(ref) if review_only else None)
-                catalog = catalog_review_eligible(card, match)
+                release = licensed_release_for_review(card, {**match, 'title': line['title']})
+                catalog = catalog_review_eligible(card, match) or bool(release)
                 completed = paid_receipt and order.status in {'已完成', '完成'} and order.shipping_method == 'prepaid'
                 if (product is None and has_target_pair and unassigned.get(ref) == order_hash
                         and paid_receipt
@@ -1003,7 +1005,8 @@ class PurchaseCostService:
                         unresolved.append({**issue, 'code': code})
                         continue
                 if (review_unit and line['quantity'] == 1 and line['image_urls']
-                        and (multi_review_eligible(card, match) or title_correction_eligible(card, match) or ref in rebuilt_refs)):
+                        and (multi_review_eligible(card, match) or (release and completed and has_target_pair)
+                             or title_correction_eligible(card, match) or ref in rebuilt_refs)):
                     candidates.append(dict(unit_id=str(review_unit), evidence_hash=order_hash,
                                            order_id=order.external_order_id, **line, **match,
                                            product_evidence=product, field_review_only=bool(review_only)))
