@@ -360,8 +360,12 @@ class PurchaseCostService:
                     continue
                 visual = purchase_visual_evidence(card, line, visual_reviews)
                 match = score_from_product(card, line, knowledge, product, visual_evidence=visual, scorer=score_match)
-                match = apply_inference(card, {**match, "item_id": line["item_id"], "evidence_hash": unit["evidence_hash"]}, decision)
-                match = {k: v for k, v in match.items() if k not in {"item_id", "evidence_hash"}}
+                # Re-bind the gallery against the actual receipt on preview and locked commit.
+                context = dict(item_id=line["item_id"], evidence_hash=unit["evidence_hash"],
+                               item_url=line.get("item_url"), image_urls=line.get("image_urls"),
+                               quantity=line.get("quantity", 1))
+                match = apply_inference(card, {**match, **context}, decision)
+                match = {k: v for k, v in match.items() if k not in context}
             if not match["recalled"]:
                 continue
             provenance = purchase_source_conflicts(card, line)

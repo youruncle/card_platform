@@ -124,6 +124,25 @@ class IndependentFinishObservation(BaseModel):
 
     def has_matching_front_evidence(self) -> bool:
         """Check the visible evidence separately from the standalone confidence gate."""
+        return (self.verdict == "same" and self.fixed_color_match == self.texture_match == "same"
+                and self._same_visible_artwork())
+
+    def establishes_different_texture(self) -> bool:
+        """Reject a fixed pattern difference only with two comparable printed fronts."""
+        left, right = self.target.fixed_surface_pattern, self.candidate.fixed_surface_pattern
+        uncertain = r"看不清|不清晰|不明确|无法(?:辨认|确认|看清|判断)|未知|\b(?:unclear|unreadable|unknown|obscured|not visible)\b"
+        return (
+            self.verdict == "different" and self.confidence >= Decimal(".90")
+            and self.texture_match == "different" and self.fixed_color_match != "unknown"
+            and self.target.artwork_kind == self.candidate.artwork_kind == "figurative"
+            and all(_specific_text(value) and not re.search(uncertain, value, re.I)
+                    for view in (self.target, self.candidate)
+                    for value in (view.fixed_surface_pattern, view.pattern_location))
+            and " ".join(left.casefold().split()) != " ".join(right.casefold().split())
+            and self._same_visible_artwork()
+        )
+
+    def _same_visible_artwork(self) -> bool:
         generic = {
             "same",
             "matching",
@@ -137,9 +156,7 @@ class IndependentFinishObservation(BaseModel):
             "未知",
         }
         return (
-            self.verdict == "same"
-            and self.layout_match == self.fixed_color_match == self.texture_match == "same"
-            and self.artwork_match == "same"
+            self.layout_match == self.artwork_match == "same"
             and (_matching_text_only(self.target, self.candidate) or (
                 self.target.artwork_kind == self.candidate.artwork_kind == "figurative"
                 and self.target.text_only_artwork is None and self.candidate.text_only_artwork is None

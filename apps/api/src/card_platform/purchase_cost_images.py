@@ -228,6 +228,8 @@ def _identity_field_is_fraction(field):
 
 def validate_observation_semantics(observation):
     """Reject ambiguous semantic assignments; a reread must supply corrected evidence."""
+    from card_platform.domain.number_roles import is_layout_label
+
     diagnostics = []
     for side in ("target_fields", "candidate_fields"):
         for index, field in enumerate(getattr(observation, side)):
@@ -236,6 +238,8 @@ def validate_observation_semantics(observation):
                 "grading_label", "sticker"
             }:
                 code = "grade_requires_external_grading_label"
+            elif field.kind == "card_number" and is_layout_label(printed_key("card_number", field.value)):
+                code = "position_is_not_checklist_number"
             elif field.kind == "card_number" and re.search(
                 r"\b(?:GUARD|FORWARD|CENTER|JERSEY|UNIFORM)\b\s*#?\s*\d+",
                 field.text, re.I
@@ -451,6 +455,26 @@ def evaluate_observation(
 
     def paired(kind):
         return bool(values(left, kind)) and values(left, kind) == values(right, kind)
+
+    from card_platform.domain.product_identity import product_matches_title
+
+    # Only a same-design, unnumbered pair with two readable backs is eligible
+    # for a blind texture comparison. A primary difference alone is inconclusive.
+    if (observation.design_match == "same" and observation.finish_match == "different"
+            and observation.finish_basis == "fixed_pattern" and len(observation.finish_detail.strip()) >= 16
+            and target_count == 2 and not suggestions
+            and not any(card.get(k) for k in ("print_run", "is_autograph", "is_memorabilia",
+                                             "is_patch", "is_redemption"))
+            and not any(f.kind in {"serial", "autograph"} for f in [*left, *right])
+            and paired("player") and paired("product") and paired("card_number")
+            and values(left, "player") == {field_key(card.get("player_name") or "")}
+            and card.get("product_name") and all(
+                field_key(f.value) == field_key(card["product_name"])
+                or product_matches_title(f.value, card["product_name"])
+                for f in left if f.kind == "product")
+            and any(f.kind == "card_number" and f.photo == 1 for f in left)
+            and any(f.kind == "card_number" and roles[f.photo] == "back" for f in right)):
+        return {**result, "reasons": ["fixed_finish_evidence_required"], "texture_review": True}
     similarity = (
         target_count >= 2 and {"front", "back"} <= set(roles.values())
         and not ls and not rs
@@ -497,6 +521,36 @@ def evaluate_observation(
             ["independent_finish_supplement"] if independent and observation.finish_match != "same" else []
         )],
     }
+
+
+def _texture_front(observation, line, gallery, binding):
+    """Only compare the receipt's original front, never an ad or a secondary detail."""
+    from card_platform.purchase_cost_archive import validate_gallery_binding
+
+    hashes = binding["candidate_sha256"]
+    targets = binding["target_sha256"]
+    try:
+        validate_gallery_binding(line, gallery, len(hashes))
+    except ValueError:
+        return None
+    roles = {p.index: p.role for p in observation.photos}
+    urls = gallery["image_urls"]
+    front = urls.index(line["image_urls"][0])
+    if (binding.get("gallery_sha256") != digest(gallery) or roles.get(front) != "front"
+            or any(list(roles.values()).count(role) != 1 for role in ("front", "back"))
+            or line.get("quantity", 1) != 1
+            or len(set(urls)) != len(urls) or "unknown" in roles.values()
+            or len(set([*targets, *hashes])) != len(targets) + len(hashes)
+            or len(targets) != 2 or any(not re.fullmatch("[a-f0-9]{64}", h) for h in targets)):
+        return None
+    return front
+
+
+def _verified_texture(confirmation, binding):
+    from card_platform.domain.independent_finish import current_independent_finish
+
+    front = current_independent_finish(confirmation, binding)
+    return front is not None and front.establishes_different_texture()
 
 
 class PurchaseImageObserver:
@@ -725,7 +779,7 @@ class PurchaseImageObserver:
                     observation, card, hashes, target_count=len(targets),
                     independent_confirmation=confirmation, binding=binding,
                 )
-        return {
+        decision = {
             **result,
             "source": "purchase_multi_image",
             "confidence": "0.90" if result["verdict"] == "same" else "0",
@@ -734,6 +788,39 @@ class PurchaseImageObserver:
             "schema_repair_attempted": repair_attempted,
             "independent_confirmation": confirmation,
         }
+        return await self._review_texture(card, line, targets, images, decision)
+
+    async def _review_texture(self, card, line, targets, images, decision, *, cached=False):
+        """Supplement eligible old observations without repeating the primary model call."""
+        if (decision.get("verdict") != "uncertain"
+                or decision.get("reasons") != ["fixed_finish_evidence_required"]
+                or decision.get("independent_confirmation") is not None):
+            return decision
+        binding = decision["evidence_binding"]
+        observation = PurchaseObservation.model_validate(decision["observations"])
+        checked = evaluate_observation(observation, card, binding["candidate_sha256"],
+                                       target_count=len(targets))
+        if not checked.get("texture_review"):
+            return decision
+        gallery = decision.get("gallery")
+        front = _texture_front(observation, line, gallery, binding)
+        if front is None:
+            return decision
+        if cached and self.remaining is not None:
+            if self.remaining <= 0:
+                raise ObservationPending("fixed texture review queued for next step")
+            self.remaining -= 1
+
+        from card_platform.comparable_image_verifier import VisualCandidate
+
+        candidate = VisualCandidate(str(line["item_id"]), line["title"], gallery["image_urls"][front])
+        confirmation = await self.verifier._confirm_unknown_finish(
+            targets[0], "image/jpeg", (candidate, images[front], "image/jpeg"), binding
+        )
+        decision = {**decision, "independent_confirmation": confirmation}
+        if _verified_texture(confirmation, binding):
+            decision.update(verdict="different", reasons=["fixed_texture_conflict"])
+        return decision
 
     async def observe(self, card, line, order_hash):
         remaining = self.remaining
@@ -774,7 +861,11 @@ class PurchaseImageObserver:
             cached = self.archive.read('pairs', key, max_age=86400)
             if (cached and cached.get('source') == 'purchase_multi_image'
                     and cached.get('evidence_binding') == binding):
-                return cached
+                supplemented = await self._review_texture(card, line, targets, images, cached, cached=True)
+                if supplemented is not cached:
+                    self.archive.write("pairs", key, supplemented)
+                    self.new_observations += 1
+                return supplemented
         if self.remaining is not None:
             if self.remaining <= 0:
                 raise ObservationPending('remaining product pairs queued for next step')
@@ -931,6 +1022,13 @@ def apply_multi_observation(card, match, decision):
         )
     except (ValueError, KeyError, TypeError):
         return match
+    if checked.get("texture_review"):
+        if (decision.get("verdict") != "different"
+                or decision.get("reasons") != ["fixed_texture_conflict"]
+                or _texture_front(observation, match, decision.get("gallery"), binding) is None
+                or not _verified_texture(decision.get("independent_confirmation"), binding)):
+            return {**match, "visual_inference": decision}
+        checked.update(verdict="different", reasons=["fixed_texture_conflict"])
     if checked["verdict"] == "different":
         # Only old descriptive-comparison early returns are safe to recompute.
         # Repair/data-integrity uncertainty must retain its veto even if the
