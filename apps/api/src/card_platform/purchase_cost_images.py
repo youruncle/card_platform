@@ -1,16 +1,16 @@
 """Purchase-only multi-photo evidence; no financial or inventory writes."""
-from card_platform.model_requests import nonthinking_extra_body
-
-
 import asyncio
 import hashlib
 import json
 import re
 import unicodedata
 from decimal import Decimal
-from urllib.parse import urlsplit
 from typing import Literal
-from pydantic import BaseModel, Field, ConfigDict, TypeAdapter
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+from card_platform.model_requests import nonthinking_extra_body
 
 
 class FieldObservation(BaseModel):
@@ -71,6 +71,7 @@ MAX_PIXELS = 32_000_000
 
 def validate_photo(content, *, max_bytes=MAX_BYTES):
     from io import BytesIO
+
     from PIL import Image
 
     if not content or len(content) > max_bytes:
@@ -147,14 +148,14 @@ def observation_binding(card, item_id, order_hash, target_hashes, candidate_hash
         "redemption_status",
         "confirmed_identity_version_id",
     )
-    return dict(
-        contract=CONTRACT,
-        identity_sha256=digest({k: card.get(k) for k in fields}),
-        item_id=str(item_id),
-        order_hash=order_hash,
-        target_sha256=list(target_hashes),
-        candidate_sha256=list(candidate_hashes),
-    )
+    return {
+        "contract": CONTRACT,
+        "identity_sha256": digest({k: card.get(k) for k in fields}),
+        "item_id": str(item_id),
+        "order_hash": order_hash,
+        "target_sha256": list(target_hashes),
+        "candidate_sha256": list(candidate_hashes),
+    }
 
 
 def _serial(value):
@@ -172,7 +173,7 @@ def printed_key(kind, value):
     """Normalize presentation only, retaining actual edition/number prefixes."""
     value = unicodedata.normalize('NFKC', value).strip()
     if kind == 'card_number':
-        value = re.sub(r'^(?:no\.\s*|#\s*|卡号\s*[:：]\s*)', '', value, flags=re.I)
+        value = re.sub(r'^(?:no\.\s*|#\s*|卡号\s*[:：]\s*)', '', value, flags=re.IGNORECASE)
     elif kind == 'season':
         season = re.fullmatch(r'(20\d{2})\s*[-–—/]\s*(20\d{2}|\d{2})', value)
         if season:
@@ -213,7 +214,7 @@ def printed_fields(fields, roles, count, *, target=False):
 
 def _identity_field_is_fraction(field):
     # Prefix removal is diagnostic only; never rewrite a card number or mint a serial.
-    diagnostic_value = re.sub(r"^(?:#|No\.?)\s*", "", field.value.strip(), flags=re.I)
+    diagnostic_value = re.sub(r"^(?:#|No\.?)\s*", "", field.value.strip(), flags=re.IGNORECASE)
     value = re.fullmatch(r"(\d+)(?:\s*/\s*(\d+))?", diagnostic_value)
     if not value:
         return False
@@ -242,7 +243,7 @@ def validate_observation_semantics(observation):
                 code = "position_is_not_checklist_number"
             elif field.kind == "card_number" and re.search(
                 r"\b(?:GUARD|FORWARD|CENTER|JERSEY|UNIFORM)\b\s*#?\s*\d+",
-                field.text, re.I
+                field.text, re.IGNORECASE
             ):
                 code = "jersey_number_is_not_checklist_number"
             elif field.kind in {"card_number", "edition"} and (
@@ -358,13 +359,13 @@ def evaluate_observation(
     observation, card, hashes, *, target_count=2, independent_confirmation=None, binding=None
 ):
     """Treat OCR as observations; never silently replace stored identity facts."""
-    result = dict(
-        verdict="uncertain",
-        reasons=[],
-        physical_anchor=None,
-        cost_authorized=False,
-        observations=observation.model_dump(mode="json"),
-    )
+    result = {
+        "verdict": "uncertain",
+        "reasons": [],
+        "physical_anchor": None,
+        "cost_authorized": False,
+        "observations": observation.model_dump(mode="json"),
+    }
     roles = {p.index: p.role for p in observation.photos}
     if len(roles) != len(observation.photos) or set(roles) != set(range(len(hashes))):
         return {**result, "reasons": ["photo_scope_incomplete"]}
@@ -420,8 +421,8 @@ def evaluate_observation(
         if (ln == rn and small_card_number_typo(normalized_number, next(iter(ln)))
                 and any(values(left, kind) and values(left, kind) == values(right, kind)
                         for kind in ('player', 'product', 'insert'))):
-            suggestions['card_number'] = dict(stored=str(expected_number), observed=next(
-                f.value for f in left if f.kind == 'card_number'))
+            suggestions['card_number'] = {"stored": str(expected_number), "observed": next(
+                f.value for f in left if f.kind == 'card_number')}
         else:
             return {**result, "reasons": ["stored_card_number_conflicts_with_images"]}
     if ls and rs:
@@ -540,7 +541,7 @@ def _texture_front(observation, line, gallery, binding):
             or any(list(roles.values()).count(role) != 1 for role in ("front", "back"))
             or line.get("quantity", 1) != 1
             or len(set(urls)) != len(urls) or "unknown" in roles.values()
-            or len(set([*targets, *hashes])) != len(targets) + len(hashes)
+            or len({*targets, *hashes}) != len(targets) + len(hashes)
             or len(targets) != 2 or any(not re.fullmatch("[a-f0-9]{64}", h) for h in targets)):
         return None
     return front
@@ -566,8 +567,8 @@ class PurchaseImageObserver:
 
     def attempt_key(self, card, line, order_hash):
         from card_platform.purchase_cost_inference import inference_key
-        return digest(dict(contract=CONTRACT, attempt=inference_key(card,line,order_hash),
-                           model=self.verifier.parallel_model))
+        return digest({"contract": CONTRACT, "attempt": inference_key(card,line,order_hash),
+                           "model": self.verifier.parallel_model})
 
     def attempt_count(self, card, line, order_hash):
         row = self.archive.read('runs', self.attempt_key(card,line,order_hash), max_age=86400) if self.archive else None
@@ -576,8 +577,8 @@ class PurchaseImageObserver:
     def record_attempt(self, card, line, order_hash, error=None):
         if self.archive:
             self.archive.write('runs', self.attempt_key(card,line,order_hash),
-                dict(attempts=self.attempt_count(card,line,order_hash)+1,
-                     error_type=type(error).__name__ if error else None))
+                {"attempts": self.attempt_count(card,line,order_hash)+1,
+                     "error_type": type(error).__name__ if error else None})
 
     async def gallery_bytes(self, line):
         if self.archive:
@@ -796,7 +797,11 @@ class PurchaseImageObserver:
                 or decision.get("reasons") != ["fixed_finish_evidence_required"]):
             return decision
         binding = decision["evidence_binding"]
-        observation = PurchaseObservation.model_validate(decision["observations"])
+        try:
+            observation = PurchaseObservation.model_validate(decision.get("observations"))
+        except ValueError:
+            # Older incomplete cache entries cannot supply a new rejection.
+            return decision
         checked = evaluate_observation(observation, card, binding["candidate_sha256"],
                                        target_count=len(targets))
         if not checked.get("texture_review"):
@@ -863,7 +868,7 @@ class PurchaseImageObserver:
                 [hashlib.sha256(b).hexdigest() for b in targets],
                 [hashlib.sha256(b).hexdigest() for b in images])
             binding['gallery_sha256'] = digest(gallery)
-            key = digest(dict(binding=binding, model=self.verifier.parallel_model))
+            key = digest({"binding": binding, "model": self.verifier.parallel_model})
             cached = self.archive.read('pairs', key, max_age=86400)
             if (cached and cached.get('source') == 'purchase_multi_image'
                     and cached.get('evidence_binding') == binding):
@@ -890,8 +895,12 @@ class ObservationPending(Exception):
 
 
 def multi_review_eligible(card, match):
-    from card_platform.purchase_cost_inference import SOFT_MISSING, TITLE_CORRECTION_CONFLICTS, title_correction_eligible
     from card_platform.domain.sketch_identity import is_sketch_card
+    from card_platform.purchase_cost_inference import (
+        SOFT_MISSING,
+        TITLE_CORRECTION_CONFLICTS,
+        title_correction_eligible,
+    )
 
     product_review = (match.get('review_evidence') or {}).get('source') in {'independent_product_images', 'legacy_field_rebuild'}
     title_review = product_review and title_correction_eligible(card, match)
@@ -936,8 +945,8 @@ def _paired_printed_identity(card, observation, decision):
         (printed_fields(observation.target_fields, {}, 2, target=True), {0: "front", 1: "back"}),
         (printed_fields(observation.candidate_fields, roles, len(roles)), roles),
     ):
-        def values(kind):
-            return {printed_key(kind, f.value) for f in fields if f.kind == kind}
+        def values(kind, source=fields):
+            return {printed_key(kind, f.value) for f in source if f.kind == kind}
 
         products = {f.value for f in fields if f.kind == "product"}
         if (not any(views[f.photo] == "back" and f.kind in {"product", "card_number", "serial"}
@@ -948,7 +957,7 @@ def _paired_printed_identity(card, observation, decision):
                 or not product_matches_title(next(iter(products)), card.get("product_name"))):
             return False
         if signed and not any(f.kind == "autograph" and re.search(
-                r"\b(?:certified autograph|authentic signature)\b|签名认证|签字认证", f.text, re.I)
+                r"\b(?:certified autograph|authentic signature)\b|签名认证|签字认证", f.text, re.IGNORECASE)
                 for f in fields):
             return False
     return True

@@ -2,20 +2,22 @@
 from copy import deepcopy
 
 import pytest
-
-from card_platform.purchase_cost_images import (
-    digest, evaluate_observation, observation_binding,
-)
-from card_platform.purchase_cost_inference import apply_inference
 from test_purchase_cost_images import evidence, field
 from test_purchase_cost_recall_repair import image_correction
 
+from card_platform.purchase_cost_images import (
+    digest,
+    evaluate_observation,
+    observation_binding,
+)
+from card_platform.purchase_cost_inference import apply_inference
+
 
 def texture_pair():
-    card = dict(
-        product_name="Chrome", player_name="Example Player", card_number="EP-7",
-        parallel_name="Disco", image_content_hashes={"front": "e" * 64, "back": "f" * 64},
-    )
+    card = {
+        "product_name": "Chrome", "player_name": "Example Player", "card_number": "EP-7",
+        "parallel_name": "Disco", "image_content_hashes": {"front": "e" * 64, "back": "f" * 64},
+    }
     fields = [
         field("card_number", "No. EP-7", photo=1), field("product", "Chrome"),
         field("product", "2025 Topps Chrome", photo=1), field("player", "Example Player"),
@@ -24,14 +26,14 @@ def texture_pair():
     primary.finish_match = "different"
     primary.finish_basis = "fixed_pattern"
     primary.finish_detail = "The target has dots around the border, the candidate has angular shards."
-    match = dict(
-        automatic=False, recalled=True, conflicts=[], missing=["平行完整名称"],
-        reasons=["产品一致"], item_id="123", evidence_hash="receipt",
-        item_url="https://cardhobby.com.cn/market/item/123",
-        image_urls=["https://images.cardhobby.com/f.jpg"],
-    )
-    gallery = dict(source_url=match["item_url"], primary_image_url=match["image_urls"][0],
-                   image_urls=[*match["image_urls"], "https://images.cardhobby.com/b.jpg"])
+    match = {
+        "automatic": False, "recalled": True, "conflicts": [], "missing": ["平行完整名称"],
+        "reasons": ["产品一致"], "item_id": "123", "evidence_hash": "receipt",
+        "item_url": "https://cardhobby.com.cn/market/item/123",
+        "image_urls": ["https://images.cardhobby.com/f.jpg"],
+    }
+    gallery = {"source_url": match["item_url"], "primary_image_url": match["image_urls"][0],
+                   "image_urls": [*match["image_urls"], "https://images.cardhobby.com/b.jpg"]}
     binding = observation_binding(
         card, "123", "receipt", list(card["image_content_hashes"].values()), ["c" * 64, "d" * 64],
     )
@@ -42,11 +44,11 @@ def texture_pair():
     secondary.update(texture_match="different", verdict="different", reason="Dots versus shards")
     secondary["target"]["fixed_surface_pattern"] = "Round dots in a grid"
     secondary["candidate"]["fixed_surface_pattern"] = "Irregular angular shards"
-    decision = dict(
-        source="purchase_multi_image", verdict="different", reasons=["fixed_texture_conflict"],
-        confidence="0", observations=primary.model_dump(mode="json"), schema_repair_attempted=False,
-        evidence_binding=binding, independent_confirmation=proof, gallery=gallery,
-    )
+    decision = {
+        "source": "purchase_multi_image", "verdict": "different", "reasons": ["fixed_texture_conflict"],
+        "confidence": "0", "observations": primary.model_dump(mode="json"), "schema_repair_attempted": False,
+        "evidence_binding": binding, "independent_confirmation": proof, "gallery": gallery,
+    }
     return card, match, decision
 
 
@@ -62,6 +64,7 @@ def test_verified_texture_difference_excludes_only_this_pair():
 async def test_reflective_color_unknown_does_not_veto_separately_visible_texture(texture, expected):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from card_platform.config import Settings
     from card_platform.purchase_cost_images import PurchaseImageObserver
 
@@ -215,7 +218,7 @@ async def test_live_and_cached_texture_review_obey_budget(tmp_path, cached, verd
     observer.gallery_bytes = AsyncMock(return_value=(decision["gallery"], gallery))
     observer.archive = PurchaseArchive(tmp_path / "cache", uuid4())
     if cached:
-        key = digest(dict(binding=binding, model=observer.verifier.parallel_model))
+        key = digest({"binding": binding, "model": observer.verifier.parallel_model})
         observer.archive.write("pairs", key, decision)
     observer.remaining = 0
     with pytest.raises(ObservationPending):

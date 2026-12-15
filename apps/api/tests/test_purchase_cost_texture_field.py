@@ -4,13 +4,13 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from purchase_cost_image_fixtures import paired_observation
+from test_purchase_cost_texture import texture_pair
 
 from card_platform.purchase_cost_archive import PurchaseArchive
 from card_platform.purchase_cost_images import ObservationPending, PurchaseImageObserver
 from card_platform.purchase_cost_inference import apply_inference
 from card_platform.purchase_cost_service import FIELD_GATE_KEY, PurchaseCostService, field_refs
-from purchase_cost_image_fixtures import paired_observation
-from test_purchase_cost_texture import texture_pair
 
 
 @pytest.mark.asyncio
@@ -76,3 +76,25 @@ async def test_only_verified_texture_difference_clears_complete_field(monkeypatc
     else:
         assert verb == "DELETE"
         assert result["observations"][-1]["reasons"] == ["fixed_texture_conflict"]
+
+
+@pytest.mark.asyncio
+async def test_photo_failure_keeps_gate_and_logs_only_redacted_diagnostics(monkeypatch, caplog):
+    card, match, _ = texture_pair()
+    row = dict(match, order_id="order", unit_id=str(uuid4()), title="Listing")
+
+    async def fail(*args):
+        try:
+            raise ValueError("private order URL")
+        except ValueError as cause:
+            raise RuntimeError("private model input") from cause
+
+    monkeypatch.setattr(PurchaseImageObserver, "observe", fail)
+    monkeypatch.setattr(PurchaseArchive, "configured", lambda *_: None)
+    conn = AsyncMock()
+    conn.execute.return_value.fetchone.return_value = None
+    result = await PurchaseCostService().observe_purchase_field(conn, uuid4(), uuid4(), card, [row], [])
+    assert result["issues"][0]["code"] == "multi_photo_observation_failed"
+    assert "RuntimeError" in caplog.text and "private" not in caplog.text
+    assert caplog.records[-1].exc_info[2] is None
+    assert caplog.records[-1].exc_info[1].__context__ is None

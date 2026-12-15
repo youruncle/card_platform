@@ -1,7 +1,7 @@
 """Second-pass front evidence, bound to the full primary asset/identity context."""
 
-from decimal import Decimal
 import re
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -39,7 +39,7 @@ def _specific_text(value: str | None) -> bool:
         "一致", "相同", "同款", "匹配", "一样", "未知", "同上", "同目标",
     } and not re.fullmatch(
         r"(?:same as|identical to|matches) (?:the )?(?:target|candidate)[.!]?",
-        value.strip(), re.I,
+        value.strip(), re.IGNORECASE,
     ))
 
 
@@ -49,7 +49,7 @@ def _describes_back_view(value: str) -> bool:
     return bool(re.search(
         r"背面|卡背|反面|\b(?:card\s+back|back(?:side)?[ -]+(?:of|view|side|layout|design|border|surface|only)"
         r"|on\s+(?:the\s+)?back|reverse[ -]+side)\b|^\s*back(?:side)?[.!:]?\s*$",
-        value, re.I,
+        value, re.IGNORECASE,
     ))
 
 
@@ -66,7 +66,7 @@ def _matching_text_only(target, candidate) -> bool:
                  "expiry_date", "parallel_and_serial"):
         fields = [getattr(text, name) for text in pair]
         if any(not _specific_text(field.location) or re.search(
-            r"背面|卡背|反面|\bback(?:side)?\b", field.location, re.I,
+            r"背面|卡背|反面|\bback(?:side)?\b", field.location, re.IGNORECASE,
         ) for field in fields):
             return False
         if name == "parallel_and_serial" and all(
@@ -136,7 +136,7 @@ class IndependentFinishObservation(BaseModel):
             # Glare can hide ink color while both fixed patterns remain legible.
             and self.texture_match == "different"
             and self.target.artwork_kind == self.candidate.artwork_kind == "figurative"
-            and all(_specific_text(value) and not re.search(uncertain, value, re.I)
+            and all(_specific_text(value) and not re.search(uncertain, value, re.IGNORECASE)
                     for view in (self.target, self.candidate)
                     for value in (view.fixed_surface_pattern, view.pattern_location))
             and " ".join(left.casefold().split()) != " ".join(right.casefold().split())
@@ -174,7 +174,7 @@ class IndependentFinishObservation(BaseModel):
                         and value.strip().casefold() not in generic
                         and not re.fullmatch(
                             r"(?:same as|identical to|matches) (?:the )?(?:target|candidate)[.!]?",
-                            value.strip(), re.I,
+                            value.strip(), re.IGNORECASE,
                         )
                         for value in (
                             subject.position, subject.body_pose, subject.arms_hands_pose,
@@ -195,7 +195,7 @@ class IndependentFinishObservation(BaseModel):
                     and not re.fullmatch(
                         r"(?:same as|identical to|matches) (?:the )?(?:target|candidate)[.!]?",
                         value.strip(),
-                        re.I,
+                        re.IGNORECASE,
                     )
                     for value in (
                         observation.layout,
