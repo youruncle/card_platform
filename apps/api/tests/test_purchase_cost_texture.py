@@ -57,6 +57,29 @@ def test_verified_texture_difference_excludes_only_this_pair():
     assert result["visual_inference"] == decision
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("texture,expected", [("different", True), ("unknown", False), ("same", False)])
+async def test_reflective_color_unknown_does_not_veto_separately_visible_texture(texture, expected):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from card_platform.config import Settings
+    from card_platform.purchase_cost_images import PurchaseImageObserver
+
+    card, match, decision = texture_pair()
+    decision.update(verdict="uncertain", reasons=["fixed_finish_evidence_required"])
+    proof = decision["independent_confirmation"]["observation"]
+    proof.update(fixed_color_match="unknown", texture_match=texture)
+    observer = PurchaseImageObserver(Settings(vision_api_key="fixture"))
+    observer.verifier = SimpleNamespace(_confirm_unknown_finish=AsyncMock())
+    observer.remaining = 0
+    result = await observer._review_texture(card, match, [b"a", b"b"], [b"c", b"d"], decision, cached=True)
+    assert (result["verdict"] == "different") == expected
+    match = apply_inference(card, match, result)
+    assert bool(match["conflicts"]) == expected and not match["automatic"]
+    assert decision["verdict"] == "uncertain" and observer.new_observations == 0
+    observer.verifier._confirm_unknown_finish.assert_not_called()
+
+
 @pytest.mark.parametrize("case", [
     "color_only", "weak", "no_artwork", "unknown", "same_description", "missing_back", "serial",
     "no_number", "no_product", "sticker", "wrong_primary", "duplicate", "switched", "repair",

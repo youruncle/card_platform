@@ -793,8 +793,7 @@ class PurchaseImageObserver:
     async def _review_texture(self, card, line, targets, images, decision, *, cached=False):
         """Supplement eligible old observations without repeating the primary model call."""
         if (decision.get("verdict") != "uncertain"
-                or decision.get("reasons") != ["fixed_finish_evidence_required"]
-                or decision.get("independent_confirmation") is not None):
+                or decision.get("reasons") != ["fixed_finish_evidence_required"]):
             return decision
         binding = decision["evidence_binding"]
         observation = PurchaseObservation.model_validate(decision["observations"])
@@ -805,6 +804,13 @@ class PurchaseImageObserver:
         gallery = decision.get("gallery")
         front = _texture_front(observation, line, gallery, binding)
         if front is None:
+            return decision
+        prior = decision.get("independent_confirmation")
+        if prior is not None:
+            # Replay only this bound pair. Do not renew its age or charge a model step.
+            if cached and _verified_texture(prior, binding):
+                return {**decision, "verdict": "different", "reasons": ["fixed_texture_conflict"],
+                        "rule_reclassified_from": decision["verdict"], "prior_reasons": decision["reasons"]}
             return decision
         if cached and self.remaining is not None:
             if self.remaining <= 0:
@@ -862,7 +868,7 @@ class PurchaseImageObserver:
             if (cached and cached.get('source') == 'purchase_multi_image'
                     and cached.get('evidence_binding') == binding):
                 supplemented = await self._review_texture(card, line, targets, images, cached, cached=True)
-                if supplemented is not cached:
+                if supplemented is not cached and cached.get("independent_confirmation") is None:
                     self.archive.write("pairs", key, supplemented)
                     self.new_observations += 1
                 return supplemented

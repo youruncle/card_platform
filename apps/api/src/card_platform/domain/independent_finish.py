@@ -133,7 +133,8 @@ class IndependentFinishObservation(BaseModel):
         uncertain = r"看不清|不清晰|不明确|无法(?:辨认|确认|看清|判断)|未知|\b(?:unclear|unreadable|unknown|obscured|not visible)\b"
         return (
             self.verdict == "different" and self.confidence >= Decimal(".90")
-            and self.texture_match == "different" and self.fixed_color_match != "unknown"
+            # Glare can hide ink color while both fixed patterns remain legible.
+            and self.texture_match == "different"
             and self.target.artwork_kind == self.candidate.artwork_kind == "figurative"
             and all(_specific_text(value) and not re.search(uncertain, value, re.I)
                     for view in (self.target, self.candidate)
