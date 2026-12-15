@@ -789,7 +789,42 @@ class PurchaseImageObserver:
             "schema_repair_attempted": repair_attempted,
             "independent_confirmation": confirmation,
         }
-        return await self._review_texture(card, line, targets, images, decision)
+        return await self._supplement_pair(card, line, targets, images, decision)
+
+    async def _supplement_pair(self, card, line, targets, images, decision, *, cached=False):
+        from card_platform.purchase_cost_stamp import STAMP_CONTRACT, paired_stamp, read_stamp
+
+        if decision.get("verdict") != "same":
+            return await self._review_texture(card, line, targets, images, decision, cached=cached)
+        if "stamp_review" in decision or decision.get("independent_confirmation") is not None:
+            return decision
+        try:
+            observation = PurchaseObservation.model_validate(decision.get("observations"))
+        except ValueError:
+            return decision
+        scope = _stamp_scope(card, line, decision, observation)
+        if scope is None:
+            return decision
+        if cached and self.remaining is not None:
+            if self.remaining <= 0:
+                raise ObservationPending("stamp check queued for next step")
+            self.remaining -= 1
+        front, total = scope
+        binding = decision["evidence_binding"]
+        # Keep the primary transcription immutable. Persist even an inconclusive
+        # supplement, so a field retry does not spend another pair of reads.
+        review = {"contract": STAMP_CONTRACT, "evidence_binding": binding,
+                  "target": await read_stamp(self.verifier, targets[0]),
+                  "candidate": await read_stamp(self.verifier, images[front])}
+        result = {**decision, "stamp_review": review}
+        if paired_stamp(review, binding, front, total):
+            from card_platform.comparable_image_verifier import VisualCandidate
+
+            candidate = VisualCandidate(str(line["item_id"]), line["title"], decision["gallery"]["image_urls"][front])
+            result["independent_confirmation"] = await self.verifier._confirm_unknown_finish(
+                targets[0], "image/jpeg", (candidate, images[front], "image/jpeg"), binding
+            )
+        return result
 
     async def _review_texture(self, card, line, targets, images, decision, *, cached=False):
         """Supplement eligible old observations without repeating the primary model call."""
@@ -872,7 +907,7 @@ class PurchaseImageObserver:
             cached = self.archive.read('pairs', key, max_age=86400)
             if (cached and cached.get('source') == 'purchase_multi_image'
                     and cached.get('evidence_binding') == binding):
-                supplemented = await self._review_texture(card, line, targets, images, cached, cached=True)
+                supplemented = await self._supplement_pair(card, line, targets, images, cached, cached=True)
                 if supplemented is not cached and cached.get("independent_confirmation") is None:
                     self.archive.write("pairs", key, supplemented)
                     self.new_observations += 1
@@ -1223,6 +1258,114 @@ def _corroborated_serial(card, match, decision, checked, observation, front):
     }
 
 
+def _consistent_print(fields, card, *, serial=None):
+    """Compare the literal print too. A recognition value may hide a different number."""
+    from card_platform.domain.product_identity import product_matches_title
+    from card_platform.domain.season import explicit_seasons
+
+    season = {(card["season_start"], card["season_end"])}
+    expected = {"player": field_key(card["player_name"]), "brand": field_key(card["brand_name"]),
+                "card_number": printed_key("card_number", str(card["card_number"]))}
+    for f in fields:
+        if f.photo >= 2 or f.kind in {"edition", "parallel", "insert", "autograph", "grade", "grade_cert"}:
+            return False
+        if f.kind not in {*expected, "product", "season", "serial"}:
+            continue
+        if f.origin != "printed":
+            return False
+        values = (f.value, f.text)
+        if f.kind in expected and any(printed_key(f.kind, v) != expected[f.kind] for v in values):
+            return False
+        if f.kind == "product" and (field_key(f.value) != field_key(f.text)
+                                    or not product_matches_title(f.value, card["product_name"])):
+            return False
+        if f.kind == "season" and any(explicit_seasons(v) != season for v in values):
+            return False
+        if f.kind == "serial" and (not serial or any(_serial(v) != _serial(serial) for v in values)):
+            return False
+    return True
+
+
+def _stamp_scope(card, line, decision, observation):
+    """A missing inventory number can prompt two blind reads, not relax matching."""
+    from card_platform.domain.season import explicit_seasons
+    from card_platform.purchase_cost_stamp import listing_total
+
+    total = listing_total(line.get("title"))
+    anchors = {"球员姓名或知识库别名一致", "年份一致", "品牌一致", "产品一致"}
+    if (not total or line.get("field_review_only") or not line.get("recalled") or line.get("automatic")
+            or line.get("conflicts") or not anchors <= set(line.get("reasons", []))
+            or not {"限编"} <= set(line.get("missing", [])) <= {"限编", "库存未确认平行"}
+            or card.get("is_numbered") is not None
+            or any(card.get(k) for k in ("serial_number", "serial_total", "print_run", "insert_name",
+                                         "parallel_name", "grade_company", "grade_value", "grade_cert_number",
+                                         "is_autograph", "is_patch", "is_memorabilia", "is_redemption"))
+            or not all(card.get(k) for k in ("player_name", "card_number", "brand_name", "product_name",
+                                              "season_start", "season_end"))
+            or decision.get("source") != "purchase_multi_image" or decision.get("verdict") != "same"
+            or decision.get("reasons") != ["paired_identity_similarity"]
+            or decision.get("schema_repair_attempted") or observation.finish_match != "same"
+            or observation.finish_basis not in {"printed_mark", "fixed_pattern"}
+            or len(observation.finish_detail.strip()) < 16 or len(observation.photos) != 2):
+        return None
+    binding = decision["evidence_binding"]
+    front = _texture_front(observation, line, decision.get("gallery"), binding)
+    if front is None or not _paired_printed_identity(card, observation, decision):
+        return None
+    season = {(card["season_start"], card["season_end"])}
+    if explicit_seasons(line["title"]) != season:
+        return None
+    for fields, back in ((observation.target_fields, 1), (observation.candidate_fields, 1 - front)):
+        if (not _consistent_print(fields, card)
+                or not {"brand", "season"} <= {f.kind for f in fields}
+                or not any(f.kind == "card_number" and f.origin == "printed" and f.photo == back for f in fields)):
+            return None
+    return front, total
+
+
+def _stamp_product_agrees(card, match, decision, observation, serial):
+    from card_platform.purchase_cost_catalog import CONTRACT, validate_product
+
+    product = match.get("product_evidence")
+    if product is None:
+        return True
+    hashes = decision["evidence_binding"]["candidate_sha256"]
+    binding = product.get("binding") or {}
+    if (binding.get("contract") != CONTRACT or binding.get("item_id") != match["item_id"]
+            or binding.get("item_url") != match["item_url"] or binding.get("image_hashes") != hashes
+            or product.get("cost_authorized") is not False):
+        return False
+    try:
+        record = validate_product(product.get("observations"), len(hashes))
+    except (TypeError, ValueError):
+        return False
+    return (record.single_card and {p.index: p.role for p in record.photos} ==
+            {p.index: p.role for p in observation.photos} and _consistent_print(record.fields, card, serial=serial))
+
+
+def _stamp_match(card, match, decision, observation, checked, finish):
+    from card_platform.purchase_cost_stamp import paired_stamp
+
+    if (not checked.get("similarity_inferred") or checked.get("verdict") != "same"
+            or not finish or not finish.has_matching_front_evidence() or finish.confidence < Decimal(".85")):
+        return None
+    scope = _stamp_scope(card, match, decision, observation)
+    if scope is None:
+        return None
+    serial = paired_stamp(decision.get("stamp_review"), decision["evidence_binding"], *scope)
+    if serial is None or not _stamp_product_agrees(card, match, decision, observation, serial):
+        return None
+    return {
+        **match, "automatic": True, "missing": [], "match_method": "inferred", "match_basis": "corroborated",
+        "confidence": str(min(finish.confidence, Decimal(".89"))), "visual_inference": decision,
+        "seller_title_missing": match["missing"], "seller_title_conflicts": match["conflicts"],
+        "reasons": [*match["reasons"], "双面印刷身份、卡号和独立正面版式、颜色、纹理一致",
+                    f"实卡及订单主图分别放大读到流水号 {serial}，与标题限量相符"],
+        "inference_warnings": [*match.get("soft_differences", []), *match["missing"],
+                               "库存未标限编，依据照片补读推测匹配，未修改库存身份。请查看订单快照核对。"],
+    }
+
+
 def apply_multi_observation(card, match, decision):
     binding = decision.get("evidence_binding") or {}
     hashes = card.get("image_content_hashes") or {}
@@ -1309,6 +1452,9 @@ def apply_multi_observation(card, match, decision):
     from card_platform.domain.independent_finish import current_independent_finish
 
     front = current_independent_finish(decision.get("independent_confirmation"), binding)
+    if "stamp_review" in decision:
+        return (_stamp_match(card, match, decision, observation, checked, front)
+                or {**match, "visual_inference": decision})
     independent = front is not None and front.establishes_same()
     soft_compatible = (
         paired_field("card_number")
