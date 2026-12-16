@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-from card_platform.purchase_cost import BUNDLE, evidence_hash, order_errors
+from card_platform.purchase_cost import evidence_hash, is_bundle_title, order_errors
 from card_platform.purchase_cost_archive import validate_gallery_binding
 from card_platform.purchase_cost_images import (
     PurchaseObservation,
@@ -43,7 +43,7 @@ def reviewable_rivals(card, preview, weak, scheduled, orders, unassigned):
         ):
             receipt = evidence_hash(order)
             for line in order.lines:
-                if line.quantity == 1 and not BUNDLE.search(line.title):
+                if line.quantity == 1 and not is_bundle_title(line.title):
                     paid[order.external_order_id, line.item_id] = receipt
     result = []
     for row in preview:

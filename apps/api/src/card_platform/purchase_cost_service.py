@@ -453,6 +453,9 @@ class PurchaseCostService:
                 continue
             provenance = purchase_source_conflicts(card, line)
             reasons = match["conflicts"] + unit["errors"] + provenance
+            if (not unit["bundle_index"] and order.get("shipping_method") == "sf_collect"
+                    and order.get("shipping_card_counts", {}).get(unit["item_id"], 1) > 1):
+                reasons.append("到付分摊已确认多卡，不能将整件金额记作单卡成本")
             snapshot_images = line["image_urls"]
             if match.get("match_basis") == "corroborated":
                 # The visual verdict can fill gaps in a listing, never gaps in
@@ -895,13 +898,13 @@ class PurchaseCostService:
     async def prepare_bundle_inference(self, conn, owner_id, item_id, orders):
         from card_platform.domain.card_identity import normalize_text
         from card_platform.purchase_bundle_verifier import PurchaseBundleVerifier
-        from card_platform.purchase_cost import BUNDLE, _phrase_in_title
+        from card_platform.purchase_cost import _phrase_in_title, is_bundle_title
         from card_platform.purchase_cost_bundle import bundle_match, purchase_player_aliases
         card = await self.card(conn, owner_id, item_id)
         knowledge = await load_purchase_cost_knowledge(conn, card)
         aliases = purchase_player_aliases(card['player_name'], knowledge, discovery=True)
         relevant = [(order, line.model_dump(mode='json')) for order in orders if not order_errors(order)
-                    for line in order.lines if line.quantity == 1 and BUNDLE.search(line.title)
+                    for line in order.lines if line.quantity == 1 and is_bundle_title(line.title)
                     and any(_phrase_in_title(name, normalize_text(line.title)) for name in aliases)]
         if not relevant or len(relevant) > 6:
             return

@@ -1,5 +1,5 @@
 """Owner-authorized collect shipping policy, separate from marketplace payment."""
-from card_platform.purchase_cost import BUNDLE, OrderCapture
+from card_platform.purchase_cost import OrderCapture, is_bundle_title
 
 
 async def apply_collect_shipping_policy(conn, owner, orders):
@@ -23,7 +23,7 @@ async def apply_collect_shipping_policy(conn, owner, orders):
         if previous and previous['capture']['lines'] == [line.model_dump(mode='json') for line in order.lines]:
             counts = {**previous['capture'].get('shipping_card_counts', {}), **counts}
         for line in order.lines:
-            if not BUNDLE.search(line.title):
+            if not is_bundle_title(line.title):
                 counts.setdefault(line.item_id, 1)
         counts = {line.item_id: counts[line.item_id] for line in order.lines if line.item_id in counts}
         result.append(OrderCapture.model_validate({

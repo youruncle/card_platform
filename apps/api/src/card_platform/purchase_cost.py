@@ -211,7 +211,22 @@ def evidence_hash(order: OrderCapture) -> str:
     ).hexdigest()
 
 
-BUNDLE = re.compile(r"打包|\blot\s*\d*|(?:[1-9]\d+|[2-9])\s*张|[两二三四五六七八九十百]\s*张|一图|组合|一套", re.I)
+BUNDLE = re.compile(r"打包|合售|\blot\s*\d*|(?:[1-9]\d+|[2-9])\s*张|[两二三四五六七八九十百]\s*张|一图|组合|一套", re.I)
+_ORDINAL = r"第\s*(?:[1-9][0-9]{0,2}|[一二三四五六七八九十]{1,3})\s*张"
+_LISTING_SUFFIX = re.compile(r"(?<!\S)" + _ORDINAL + r"\s*$")
+
+
+def is_bundle_title(title: str) -> bool:
+    """A single, separated trailing ordinal labels a listing, not its quantity."""
+    text = unicodedata.normalize("NFKC", title)
+    suffix = _LISTING_SUFFIX.search(text)
+    if suffix:
+        prefix = text[:suffix.start()]
+        # Multiple ordinals can describe a group, even if the first is 第一张.
+        if re.search(_ORDINAL, prefix):
+            return True
+        text = prefix
+    return bool(BUNDLE.search(text) or BUNDLE.search(normalize_text(text)))
 
 
 def _phrase_in_title(value: object, title: str) -> bool:
@@ -344,7 +359,7 @@ def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = No
         conflicts.append('逐图复核确认非同款')
     score = 0
     soft_differences = []
-    if BUNDLE.search(title):
+    if is_bundle_title(identity_listing):
         conflicts.append("多卡打包商品须人工拆分，不能当成单卡")
     aliases = purchase_player_aliases(identity.player_name, knowledge)
     subjects = player_roster_components(identity.player_name)
