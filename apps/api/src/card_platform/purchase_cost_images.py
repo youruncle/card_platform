@@ -67,6 +67,22 @@ MAX_PHOTOS = 6
 # Owned originals support the same bounded size as ordinary card uploads.
 MAX_BYTES = 10 * 1024 * 1024
 MAX_PIXELS = 32_000_000
+# A single non-progressive RGB JPEG can use up to 96 MiB of decoded RGB
+# pixels. Keep the existing limits for other modes and larger edge lengths.
+MAX_RGB_JPEG_PIXELS = 96 * 1024 * 1024 // 3
+MAX_RGB_JPEG_EDGE = 8192
+
+
+def _pixel_limit(image):
+    if (
+        image.format == "JPEG"
+        and image.mode == "RGB"
+        and not image.info.get("progressive")
+        and not image.info.get("progression")
+        and max(image.size) <= MAX_RGB_JPEG_EDGE
+    ):
+        return MAX_RGB_JPEG_PIXELS
+    return MAX_PIXELS
 
 
 def validate_photo(content, *, max_bytes=MAX_BYTES):
@@ -81,7 +97,7 @@ def validate_photo(content, *, max_bytes=MAX_BYTES):
         if (
             image.format not in {"JPEG", "MPO", "PNG", "WEBP"}
             or min(width, height) < 16
-            or width * height > MAX_PIXELS
+            or width * height > _pixel_limit(image)
         ):
             raise ValueError("photo_dimensions_or_format")
 
