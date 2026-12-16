@@ -81,7 +81,7 @@ def test_cached_similarity_supplement_uses_independent_fronts_once(monkeypatch, 
 
     async def check():
         observer = object.__new__(PurchaseImageObserver)
-        observer.verifier = SimpleNamespace(_confirm_unknown_finish=confirm)
+        observer.verifier = SimpleNamespace(_confirm_unknown_finish=confirm, _slots=lambda _: asyncio.Semaphore(1))
         monkeypatch.setattr(purchase_cost_stamp, "read_stamp", blind)
         args = (card, line, ["target", "own_back"], ["candidate", "listing_back"])
         observer.remaining = 0

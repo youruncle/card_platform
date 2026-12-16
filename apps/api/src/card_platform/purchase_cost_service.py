@@ -68,6 +68,47 @@ FIELD_GATE_KEY = hashlib.sha256(b'purchase-cost-candidate-field-v1').hexdigest()
 PRODUCT_EVIDENCE_RETRY_SECONDS = 300
 
 
+async def _observe_in_order(card, ordered, readers):
+    """Overlap independent image reads only. The caller owns the SQL transaction."""
+    async def read(reader, row):
+        try:
+            async with asyncio.timeout(90):
+                return await reader.observe(card, row, row['evidence_hash'])
+        except Exception as error:
+            return error
+
+    active = {}
+    results = []
+
+    async def consume(reader):
+        while reader.remaining and len(results) < len(ordered):
+            # Claim the next index before yielding. A cache hit keeps this
+            # reader free to start another row while the peer is waiting.
+            index = len(results)
+            row = ordered[index]
+            primary = (row.get('image_urls') or [None])[0]
+            if any(row.get('item_id') == item or not primary or not image or primary == image
+                   for item, image in active.values()):
+                return  # Retry this adjacent row after the shared gallery is idle.
+            active[index] = row.get('item_id'), primary
+            results.append(None)
+            try:
+                results[index] = await read(reader, row)
+            finally:
+                del active[index]
+
+    while len(results) < len(ordered) and any(reader.remaining for reader in readers):
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(consume(reader)) for reader in readers if reader.remaining]
+        for task in tasks:
+            task.result()  # Propagate cancellation even if only one reader was cancelled.
+    for row, result in zip(ordered, results):
+        yield row, result
+    # An exhausted reader can still replay bound evidence without new model work.
+    for row in ordered[len(results):]:
+        yield row, await read(readers[0], row)
+
+
 def _private_failure(error):
     """Keep failure type and location, never URL, model input, SQL or exception chain."""
     trace = error.__traceback__
@@ -1162,18 +1203,24 @@ class PurchaseCostService:
     async def observe_purchase_field(self, conn, owner_id, item_id, card, candidates, unresolved):
         from card_platform.purchase_cost_archive import PurchaseArchive
         from card_platform.purchase_cost_images import ObservationPending, PurchaseImageObserver
-        observer = PurchaseImageObserver(get_settings())
-        observer.archive = PurchaseArchive.configured(get_settings(), owner_id)
-        observer.remaining = 2
+        settings = get_settings()
+        archive = PurchaseArchive.configured(settings, owner_id)
+        # The field budget stays at two. Each reader accounts for failures,
+        # cache hits and supplements independently, even on cancellation.
+        readers = [PurchaseImageObserver(settings) for _ in range(min(2, max(1, len(candidates))))]
+        for reader in readers:
+            reader.archive = archive
+            reader.remaining = 1
+        observer = readers[0]
         issues = list(unresolved)
         decisions = []
         # Failed candidates retain their attempts, so an unavailable first URL
         # cannot consume every subsequent step and starve the rest of the field.
         ordered = sorted(candidates,key=lambda row:observer.attempt_count(card,row,row['evidence_hash']))
-        for row in ordered:
+        async for row, evidence in _observe_in_order(card, ordered, readers):
             try:
-                async with asyncio.timeout(90):
-                    evidence = await observer.observe(card,row,row['evidence_hash'])
+                if isinstance(evidence, Exception):
+                    raise evidence
                 if row.get('rejection_only'):
                     # Only the owner-scoped pair cache may retain this observation.
                     # Never persist a weak listing as a selectable positive inference.
@@ -1222,7 +1269,7 @@ class PurchaseCostService:
             await conn.execute('DELETE FROM cardhobby_cost_visual_inference WHERE owner_id=%s AND collection_item_id=%s AND fingerprint=%s',
                                (owner_id,item_id,FIELD_GATE_KEY))
         return {'attempted': len(candidates),'issues': issues,
-                    'new_observations': observer.new_observations,
+                    'new_observations': sum(reader.new_observations for reader in readers),
                     'untried_candidates': sum(observer.attempt_count(card,row,row['evidence_hash']) == 0 for row in candidates),
                     'observations': [{'item_id': row['item_id'],'verdict': e['verdict'],'reasons': e['reasons']} for row,e in decisions]}
 

@@ -782,8 +782,8 @@ class PurchaseImageObserver:
                     line["title"],
                     gallery["image_urls"][front],
                 )
-                confirmation = await self.verifier._confirm_unknown_finish(
-                    targets[0], "image/jpeg", (candidate, images[front], "image/jpeg"), binding
+                confirmation = await self._confirm_finish(
+                    targets[0], candidate, images[front], binding
                 )
             if not independent_finish_is_current(confirmation, binding):
                 result = {
@@ -806,6 +806,13 @@ class PurchaseImageObserver:
             "independent_confirmation": confirmation,
         }
         return await self._supplement_pair(card, line, targets, images, decision)
+
+    async def _confirm_finish(self, target, candidate, photo, binding):
+        # The primary read and each stamp read have already released their model slot.
+        async with self.verifier._slots("models"):
+            return await self.verifier._confirm_unknown_finish(
+                target, "image/jpeg", (candidate, photo, "image/jpeg"), binding
+            )
 
     async def _supplement_pair(self, card, line, targets, images, decision, *, cached=False):
         from card_platform.purchase_cost_stamp import STAMP_CONTRACT, paired_stamp, read_stamp
@@ -837,8 +844,8 @@ class PurchaseImageObserver:
             from card_platform.comparable_image_verifier import VisualCandidate
 
             candidate = VisualCandidate(str(line["item_id"]), line["title"], decision["gallery"]["image_urls"][front])
-            result["independent_confirmation"] = await self.verifier._confirm_unknown_finish(
-                targets[0], "image/jpeg", (candidate, images[front], "image/jpeg"), binding
+            result["independent_confirmation"] = await self._confirm_finish(
+                targets[0], candidate, images[front], binding
             )
         return result
 
@@ -876,9 +883,7 @@ class PurchaseImageObserver:
         from card_platform.comparable_image_verifier import VisualCandidate
 
         candidate = VisualCandidate(str(line["item_id"]), line["title"], gallery["image_urls"][front])
-        confirmation = await self.verifier._confirm_unknown_finish(
-            targets[0], "image/jpeg", (candidate, images[front], "image/jpeg"), binding
-        )
+        confirmation = await self._confirm_finish(targets[0], candidate, images[front], binding)
         decision = {**decision, "independent_confirmation": confirmation}
         if _verified_texture(confirmation, binding):
             decision.update(verdict="different", reasons=["fixed_texture_conflict"])
