@@ -21,6 +21,7 @@ from card_platform.purchase_cost import (
     OrderCapture,
     allocate_shipping,
     evidence_hash,
+    is_bundle_title,
     order_errors,
     prepare_purchase_recall,
     purchase_source_conflicts,
@@ -38,6 +39,7 @@ from card_platform.purchase_cost_images import (
     CATALOG_CONFLICTS,
     PRODUCT_EVIDENCE_TITLE_ANCHORS,
     catalog_review_eligible,
+    digest,
     licensed_release_for_review,
     multi_review_eligible,
 )
@@ -203,6 +205,35 @@ def field_scope(decision):
     if decision.get('scope_version') != 2:
         legacy.update(orders)
     return orders, refs, legacy
+
+
+def known_collect_pack(method, counts, item_id):
+    return method == 'sf_collect' and counts.get(item_id, 1) > 1
+
+
+def reviewable_occupied_unit(rival, item_id, order, order_hash, line):
+    """Only a current single card owned by another holding can be ruled out."""
+    return (rival['assigned_item'] is not None and rival['assigned_item'] != item_id
+            and rival['unit_index'] == 0 and rival['order_evidence_hash'] == order_hash
+            and line['quantity'] == 1 and bool(line['image_urls']) and not is_bundle_title(line['title'])
+            and not known_collect_pack(order.shipping_method, order.shipping_card_counts, line['item_id']))
+
+
+def rival_face_hashes(row, evidence):
+    """Return the physical faces of a bound single-card listing, excluding ads."""
+    if evidence.get('source') != 'purchase_multi_image':
+        return set()
+    binding = evidence['evidence_binding']
+    gallery = evidence.get('gallery')
+    hashes = binding['candidate_sha256']
+    validate_gallery_binding(row, gallery, len(hashes))
+    observation = evidence['observations']
+    faces = [p['index'] for p in observation['photos'] if p['role'] in ('front', 'back')]
+    if (binding.get('gallery_sha256') != digest(gallery)
+            or observation.get('front_back_consistent') is not True
+            or gallery['image_urls'].index(row['image_urls'][0]) not in faces):
+        return set()
+    return {hashes[i] for i in faces}
 
 
 def legacy_rebuild_refs(legacy_orders, orders, historical, units):
@@ -453,8 +484,8 @@ class PurchaseCostService:
                 continue
             provenance = purchase_source_conflicts(card, line)
             reasons = match["conflicts"] + unit["errors"] + provenance
-            if (not unit["bundle_index"] and order.get("shipping_method") == "sf_collect"
-                    and order.get("shipping_card_counts", {}).get(unit["item_id"], 1) > 1):
+            if not unit["bundle_index"] and known_collect_pack(
+                    order.get("shipping_method"), order.get("shipping_card_counts", {}), unit["item_id"]):
                 reasons.append("到付分摊已确认多卡，不能将整件金额记作单卡成本")
             snapshot_images = line["image_urls"]
             if match.get("match_basis") == "corroborated":
@@ -973,7 +1004,7 @@ class PurchaseCostService:
         candidates = [row for row in preview['candidates'] if row['order_id'] in fresh_ids
                       and inference_eligible(card,row) and row['image_urls']]
         knowledge = await load_purchase_cost_knowledge(conn, card)
-        units = await conn.execute('''SELECT u.id,u.item_id,o.external_order_id,
+        units = await conn.execute('''SELECT u.id,u.item_id,o.external_order_id,u.unit_index,
             o.evidence_hash AS order_evidence_hash,a.collection_item_id AS assigned_item,
             (a.collection_item_id IS NOT NULL AND NOT (%s AND a.collection_item_id=%s)) AS occupied
             FROM cardhobby_purchase_unit u JOIN cardhobby_purchase_order o ON o.id=u.order_id
@@ -990,8 +1021,9 @@ class PurchaseCostService:
         # Historical scope can be excluded by current negative photo evidence
         # even if another inventory item owns the unit. This map is used only
         # for field review; it never adds an available purchase candidate.
-        review_units = {(row['external_order_id'], row['item_id']): row['id']
+        review_units = {(row['external_order_id'], row['item_id']): row
                         for row in unit_rows if row['occupied']}
+        historical_refs = pending_refs | rebuilt_refs
         hashes = card.get('image_content_hashes') or {}
         has_target_pair = bool(hashes.get('front') and hashes.get('back'))
         product_step_used = False
@@ -1003,20 +1035,25 @@ class PurchaseCostService:
                 line = captured.model_dump(mode='json')
                 ref = (order.external_order_id, line['item_id'])
                 unit = available.get(ref)
-                review_only = not unit and ref in rebuilt_refs and ref in review_units
-                if ref in pending_refs | rebuilt_refs and not unit and not review_only:
+                rival = review_units.get(ref) if ref in historical_refs else None
+                # Explicit and reconstructed history require the same proof.
+                if ref in historical_refs and not (
+                    (unit and not rival) or
+                    (not unit and rival and reviewable_occupied_unit(rival, item_id, order, order_hash, line))
+                ):
                     unresolved.append({'order_id': ref[0],'item_id': ref[1],'code': 'previous_candidate_unavailable'})
+                    continue
                 paid_receipt = order.paid_total is not None and order.shipping_basis == 'order'
                 product = current_product_evidence(archive, line, paid_receipt=paid_receipt)
                 match = score_from_product(card, line, knowledge, product, scorer=score_match)
-                if ref in rebuilt_refs:
+                if ref in rebuilt_refs or rival:
                     match = {**match, 'recalled': True, 'automatic': False,
-                             'review_evidence': {'source': 'legacy_field_rebuild'}}
+                             'review_evidence': {'source': 'occupied_rival' if rival else 'legacy_field_rebuild'}}
                 if ref not in rebuilt_refs and any(row['unit_id'] == str(unit) and row['automatic']
                        and (row.get('visual_inference') or {}).get('source') != 'purchase_multi_image'
                        for row in preview['candidates']):
                     continue
-                review_unit = unit or (review_units.get(ref) if review_only else None)
+                review_unit = rival['id'] if rival else unit
                 release = licensed_release_for_review(card, {**match, 'title': line['title']})
                 catalog = catalog_review_eligible(card, match) or bool(release)
                 completed = paid_receipt and order.status in {'已完成', '完成'} and order.shipping_method == 'prepaid'
@@ -1051,10 +1088,10 @@ class PurchaseCostService:
                         continue
                 if (review_unit and line['quantity'] == 1 and line['image_urls']
                         and (multi_review_eligible(card, match) or (release and completed and has_target_pair)
-                             or title_correction_eligible(card, match) or ref in rebuilt_refs)):
+                             or title_correction_eligible(card, match) or ref in rebuilt_refs or rival)):
                     candidates.append(dict(unit_id=str(review_unit), evidence_hash=order_hash,
                                            order_id=order.external_order_id, **line, **match,
-                                           product_evidence=product, field_review_only=bool(review_only)))
+                                           product_evidence=product, field_review_only=bool(rival)))
                 elif unit and title_correction_eligible(card, match):
                     unresolved.append({'order_id': order.external_order_id,'item_id': line['item_id'],'code': 'unsupported_product_candidate'})
                 elif (unit and not match['automatic'] and not inference_eligible(card,match)
@@ -1111,7 +1148,8 @@ class PurchaseCostService:
         # it is limited to single-photo unnumbered cards and cannot bypass
         # missing serials or true parallel claims.
         if len(candidates) <= 6 and all(
-                title_correction_eligible(card,row) and not multi_review_eligible(card,row) for row in candidates):
+                not row.get('field_review_only') and title_correction_eligible(card,row)
+                and not multi_review_eligible(card,row) for row in candidates):
             if any(len(row['image_urls']) != 1 for row in candidates):
                 unresolved.append({'code': 'legacy_title_correction_requires_multi_photo_review'})
                 await self.incomplete_field(conn,owner_id,item_id,{r['order_id'] for r in candidates},
@@ -1217,6 +1255,8 @@ class PurchaseCostService:
         observer = readers[0]
         issues = list(unresolved)
         decisions = []
+        exclusions = []
+        lead_images = set((card.get('image_content_hashes') or {}).values())
         # Failed candidates retain their attempts, so an unavailable first URL
         # cannot consume every subsequent step and starve the rest of the field.
         ordered = sorted(candidates,key=lambda row:observer.attempt_count(card,row,row['evidence_hash']))
@@ -1240,10 +1280,13 @@ class PurchaseCostService:
                 verified_rejection = (evidence.get('verdict') == 'different'
                     and bool(set(match['conflicts']) - set(row['conflicts']))
                     and match.get('visual_inference') == evidence)
-                if row.get('field_review_only') and not verified_rejection:
-                    issues.append({'order_id': row['order_id'],'item_id': row['item_id'],
-                                       'code': 'previous_candidate_unavailable'})
-                elif not match['automatic'] and not verified_rejection:
+                if row.get('field_review_only'):
+                    # Never make another card's purchase selectable via an inference.
+                    exclusions.append((row, rival_face_hashes(row, evidence) if verified_rejection else set()))
+                    continue
+                if match['automatic']:
+                    lead_images.update((evidence.get('evidence_binding') or {}).get('candidate_sha256') or [])
+                if not match['automatic'] and not verified_rejection:
                     issues.append({'order_id': row['order_id'],'item_id': row['item_id'],
                                        'code': 'multi_photo_identity_unconfirmed','reasons': evidence['reasons']})
                 decisions.append((row,evidence))
@@ -1254,6 +1297,11 @@ class PurchaseCostService:
                 logger.warning("purchase_multi_photo_failed", exc_info=_private_failure(error))
                 issues.append({'order_id': row['order_id'],'item_id': row['item_id'],
                                    'code': 'multi_photo_observation_failed','type': type(error).__name__})
+        # Read order is immaterial: a photo cannot support both the lead and its exclusion.
+        for row, faces in exclusions:
+            if not faces or faces & lead_images:
+                issues.append({'order_id': row['order_id'], 'item_id': row['item_id'],
+                               'code': 'previous_candidate_unavailable'})
         # Keep each independently verified observation intact. The field gate
         # below commits atomically with these rows and blocks every automatic
         # path; explicit selection can still show verified choices. Uncertain
