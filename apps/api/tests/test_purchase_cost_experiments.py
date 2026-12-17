@@ -89,3 +89,58 @@ def test_repeated_reference_unit_is_not_a_second_gain():
     labels["q"] = labels["p"]
     with pytest.raises(ValueError):
         compare(labels, old, new)
+
+
+def test_missing_baseline_hits_route_gain_to_research_only():
+    labels, old, new = panel()
+    old["h"] = new["h"] = None
+    old["q"] = new["q"] = ["unknown", 401, 3]
+    result = compare(labels, old, new)
+    assert not result["eligible"]
+    assert result["unverified"] == 1 and result["gained"] == 1
+    assert result["missing_baseline_hits"] == ["manual"]
+    assert result["research_followup"]
+    assert not compare(labels, old, old)["research_followup"]
+
+
+def test_true_gain_with_clean_controls_goes_to_normal_validation():
+    result = compare(*panel())
+    assert result["eligible"] and not result["research_followup"]
+    assert result["missing_baseline_hits"] == []
+
+
+@pytest.mark.parametrize("key", ["h", "a", "n"])
+def test_research_cannot_skip_a_control_group(key):
+    filtered = [{k: v for k, v in values.items() if k != key} for values in panel()]
+    assert not compare(*filtered)["research_followup"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (None, ["unknown", 300, 5]),
+        (["unknown", 300, 5], None),
+        (["unknown", 300, 5], ["other", 300, 5]),
+        (["unknown", 300, 5], ["unknown", 301, 4]),
+        (["u", 300, 5], ["u", 300, 5]),
+    ],
+)
+def test_research_does_not_offset_changed_risks_with_a_gain(before, after):
+    labels, old, new = panel()
+    old["h"] = new["h"] = None
+    old["q"], new["q"] = before, after
+    result = compare(labels, old, new)
+    assert result["gained"] == 1
+    assert not result["research_followup"] and not result["eligible"]
+
+
+def test_research_only_adds_correct_decisions_to_previously_empty_cards():
+    labels, old, new = panel()
+    old["h"] = new["h"] = None
+    old["p"] = ["other", 500, 15]
+    assert not compare(labels, old, new)["research_followup"]
+    old["p"] = None
+    new["a"] = None
+    assert not compare(labels, old, new)["research_followup"]
+    new["a"] = tuple(old["a"])
+    assert compare(labels, old, new)["research_followup"]

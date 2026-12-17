@@ -45,6 +45,7 @@ def compare(labels, baseline, proposed):
     count = Counter()
     units = set()
     known = set()
+    additions_only = True
     for key, (group, expected) in labels.items():
         if group not in {"pending", "manual", "automatic", "negative"}:
             raise ValueError("unknown reference stratum")
@@ -65,11 +66,15 @@ def compare(labels, baseline, proposed):
         count[group] += 1
         was_correct = bool(expected and old and tuple(old) == tuple(expected))
         correct = bool(expected and new and tuple(new) == tuple(expected))
+        if tuple(old or ()) != tuple(new or ()):
+            # Net counts can hide a new mistake offset by another correction.
+            additions_only &= group == "pending" and old is None and correct
         if group == "pending":
             count["before"] += was_correct
             count["after"] += correct
             count["gained"] += correct and not was_correct
         elif group in {"manual", "automatic"}:
+            count[group + "_baseline_hits"] += was_correct
             count[group + "_retained"] += was_correct and correct
         if was_correct and not correct:
             count["lost"] += 1
@@ -115,10 +120,24 @@ def compare(labels, baseline, proposed):
         and not any(count[key] for key in risks)
     )
     n = count["pending"]
+    # A baseline that abstains on a whole control group can never retain a hit.
+    # Keep useful evidence for another blind trial without changing eligibility.
+    missing_hits = [
+        group for group in ("manual", "automatic") if not count[group + "_baseline_hits"]
+    ]
+    research_followup = (
+        not eligible
+        and count["gained"] > 0
+        and additions_only
+        and not count["duplicates"]
+        and all(count[group] for group in ("manual", "automatic", "negative"))
+    )
     return {
         **{key: count[key] for key in (*fields, *risks)},
         "before_rate": count["before"] / n if n else None,
         "after_rate": count["after"] / n if n else None,
         "gain_rate": (count["after"] - count["before"]) / n if n else None,
         "eligible": eligible,
+        "missing_baseline_hits": missing_hits,
+        "research_followup": research_followup,
     }
