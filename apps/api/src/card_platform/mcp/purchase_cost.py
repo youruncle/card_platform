@@ -192,17 +192,31 @@ class PurchaseLookupWorker:
             async with asyncio.timeout(240):
                 await self.tools.grant(principal)
                 async with self.tools.database.connection() as conn:
+                    fallback = []
                     if row['item_id']:
                         if await card_revision(conn,principal.owner_id,row['item_id'])!=row['expected_revision']:
                             raise McpFailure('REVISION_CONFLICT','目标已变化')
                         plan=await self.tools.service.search_plan(conn,principal.owner_id,row['item_id'],refresh=True)
                         keywords=plan['keywords']
+                        fallback = plan.get('fallback_keywords', [])[:1]
                     else:
                         keywords=row['keywords']
                     if not keywords:
                         raise McpFailure('INSUFFICIENT_EVIDENCE','尚无可靠查询关键词')
-                    capture=await self.tools.account_factory().search(conn,principal.owner_id,keywords,prefer_live=True)
+                    account = self.tools.account_factory()
+                    capture=await account.search(conn,principal.owner_id,keywords,prefer_live=True)
                 await self.tools.grant(principal)
+                # Keep the original search intact whenever it returned any order.
+                # A private-history placeholder has no live page budget.
+                if (fallback and capture['complete'] and not capture['orders']
+                        and capture.get('remaining_pages', 0) > 0):
+                    async with self.tools.database.connection() as conn:
+                        if await card_revision(conn, principal.owner_id, row['item_id']) != row['expected_revision']:
+                            raise McpFailure('REVISION_CONFLICT', '目标已变化')
+                        capture = await account.search(conn, principal.owner_id, fallback,
+                            prefer_live=True, max_pages=capture['remaining_pages'])
+                        keywords = [*keywords, *fallback]
+                    await self.tools.grant(principal)
                 orders=[OrderCapture.model_validate(o) for o in capture['orders']]
                 if sum(line.quantity for order in orders for line in order.lines)>10000:
                     raise McpFailure('INVALID_INPUT','候选件数超过10000','缩小关键词范围后重新查询')

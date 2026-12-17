@@ -38,6 +38,16 @@ function api(getPlan=()=>plan,resolve=()=>outcome('recorded',{recorded:candidate
 }
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
 
+test('background corroborated matches report the recorded card amount and receipt without asking for approval',async()=>{
+  bridge(()=>({orders:[{fixture:'order'}],complete:true}));
+  api(()=>plan,()=>outcome('recorded',{recorded:{...candidate,match_method:'inferred',match_basis:'corroborated',order_paid_total:'88.25'}}));
+  const hook=renderHook(()=>usePurchaseCostLookup('owner1',()=>{}));
+  act(()=>hook.result.current.start('card1'));
+  await waitFor(()=>assert.equal(hook.result.current.lookups.card1.status,'recorded'));
+  assert.match(hook.result.current.lookups.card1.message,/综合匹配.*¥10.04.*订单快照/);
+  assert.doesNotMatch(hook.result.current.lookups.card1.message,/88.25|请确认/);
+});
+
 test('starts immediately, deduplicates the same card and preserves the result after a failed refresh',async()=>{
   const pending=deferred();const searches=bridge(()=>pending.promise);const calls=api();let recorded=0;
   const hook=renderHook(()=>usePurchaseCostLookup('owner1',()=>{recorded++;throw new Error('refresh unavailable');}));

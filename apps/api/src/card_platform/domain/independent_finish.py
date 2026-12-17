@@ -1,7 +1,7 @@
 """Second-pass front evidence, bound to the full primary asset/identity context."""
 
-from decimal import Decimal
 import re
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -39,7 +39,7 @@ def _specific_text(value: str | None) -> bool:
         "一致", "相同", "同款", "匹配", "一样", "未知", "同上", "同目标",
     } and not re.fullmatch(
         r"(?:same as|identical to|matches) (?:the )?(?:target|candidate)[.!]?",
-        value.strip(), re.I,
+        value.strip(), re.IGNORECASE,
     ))
 
 
@@ -49,7 +49,7 @@ def _describes_back_view(value: str) -> bool:
     return bool(re.search(
         r"背面|卡背|反面|\b(?:card\s+back|back(?:side)?[ -]+(?:of|view|side|layout|design|border|surface|only)"
         r"|on\s+(?:the\s+)?back|reverse[ -]+side)\b|^\s*back(?:side)?[.!:]?\s*$",
-        value, re.I,
+        value, re.IGNORECASE,
     ))
 
 
@@ -66,7 +66,7 @@ def _matching_text_only(target, candidate) -> bool:
                  "expiry_date", "parallel_and_serial"):
         fields = [getattr(text, name) for text in pair]
         if any(not _specific_text(field.location) or re.search(
-            r"背面|卡背|反面|\bback(?:side)?\b", field.location, re.I,
+            r"背面|卡背|反面|\bback(?:side)?\b", field.location, re.IGNORECASE,
         ) for field in fields):
             return False
         if name == "parallel_and_serial" and all(
@@ -120,6 +120,35 @@ class IndependentFinishObservation(BaseModel):
     reason: str
 
     def establishes_same(self) -> bool:
+        return self.confidence >= Decimal(".90") and self.has_matching_front_evidence()
+
+    def has_matching_front_evidence(self) -> bool:
+        """Check the visible evidence separately from the standalone confidence gate."""
+        return (self.verdict == "same" and self.fixed_color_match == self.texture_match == "same"
+                and self._same_visible_artwork())
+
+    def matches_except_unknown_texture(self) -> bool:
+        """Visible agreement for corroboration only. Never a standalone finish verdict."""
+        return (self.verdict == "uncertain" and self.texture_match == "unknown"
+                and self.fixed_color_match == "same" and self._same_visible_artwork())
+
+    def establishes_different_texture(self) -> bool:
+        """Reject a fixed pattern difference only with two comparable printed fronts."""
+        left, right = self.target.fixed_surface_pattern, self.candidate.fixed_surface_pattern
+        uncertain = r"看不清|不清晰|不明确|无法(?:辨认|确认|看清|判断)|未知|\b(?:unclear|unreadable|unknown|obscured|not visible)\b"
+        return (
+            self.verdict == "different" and self.confidence >= Decimal(".90")
+            # Glare can hide ink color while both fixed patterns remain legible.
+            and self.texture_match == "different"
+            and self.target.artwork_kind == self.candidate.artwork_kind == "figurative"
+            and all(_specific_text(value) and not re.search(uncertain, value, re.IGNORECASE)
+                    for view in (self.target, self.candidate)
+                    for value in (view.fixed_surface_pattern, view.pattern_location))
+            and " ".join(left.casefold().split()) != " ".join(right.casefold().split())
+            and self._same_visible_artwork()
+        )
+
+    def _same_visible_artwork(self) -> bool:
         generic = {
             "same",
             "matching",
@@ -133,10 +162,7 @@ class IndependentFinishObservation(BaseModel):
             "未知",
         }
         return (
-            self.verdict == "same"
-            and self.confidence >= Decimal(".90")
-            and self.layout_match == self.fixed_color_match == self.texture_match == "same"
-            and self.artwork_match == "same"
+            self.layout_match == self.artwork_match == "same"
             and (_matching_text_only(self.target, self.candidate) or (
                 self.target.artwork_kind == self.candidate.artwork_kind == "figurative"
                 and self.target.text_only_artwork is None and self.candidate.text_only_artwork is None
@@ -153,7 +179,7 @@ class IndependentFinishObservation(BaseModel):
                         and value.strip().casefold() not in generic
                         and not re.fullmatch(
                             r"(?:same as|identical to|matches) (?:the )?(?:target|candidate)[.!]?",
-                            value.strip(), re.I,
+                            value.strip(), re.IGNORECASE,
                         )
                         for value in (
                             subject.position, subject.body_pose, subject.arms_hands_pose,
@@ -174,7 +200,7 @@ class IndependentFinishObservation(BaseModel):
                     and not re.fullmatch(
                         r"(?:same as|identical to|matches) (?:the )?(?:target|candidate)[.!]?",
                         value.strip(),
-                        re.I,
+                        re.IGNORECASE,
                     )
                     for value in (
                         observation.layout,
@@ -203,19 +229,23 @@ def requires_text_only_reobservation(confirmation) -> bool:
                     for view in (observation.target, observation.candidate)))
 
 
-def independent_finish_is_current(confirmation, binding) -> bool:
-    """Never promote a free-text reason or a confirmation for different assets."""
+def current_independent_finish(confirmation, binding) -> IndependentFinishObservation | None:
+    """Read an observation only for this exact asset, identity and model contract."""
     if not isinstance(confirmation, dict) or not isinstance(binding, dict) or not binding:
-        return False
+        return None
     if (
         confirmation.get("contract") != INDEPENDENT_FINISH_CONTRACT
         or not str(confirmation.get("model") or "").strip()
         or confirmation.get("evidence_binding") != binding
     ):
-        return False
+        return None
     try:
-        return IndependentFinishObservation.model_validate(
-            confirmation.get("observation")
-        ).establishes_same()
+        return IndependentFinishObservation.model_validate(confirmation.get("observation"))
     except (TypeError, ValueError):
-        return False
+        return None
+
+
+def independent_finish_is_current(confirmation, binding) -> bool:
+    """Never promote a free-text reason or a confirmation for different assets."""
+    observation = current_independent_finish(confirmation, binding)
+    return observation is not None and observation.establishes_same()

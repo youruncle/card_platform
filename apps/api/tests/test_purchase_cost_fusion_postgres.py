@@ -11,7 +11,8 @@ from psycopg.types.json import Jsonb
 from card_platform.config import get_settings
 from card_platform.purchase_cost import OrderCapture
 from card_platform.purchase_cost_archive import PurchaseArchive
-from card_platform.purchase_cost_images import PurchaseImageObserver
+from card_platform.ingestion.cardhobby_public_item import canonical_public_item_url
+from card_platform.purchase_cost_images import PurchaseImageObserver, digest
 from card_platform.purchase_cost_service import FIELD_GATE_KEY, PurchaseCostService
 from purchase_cost_image_fixtures import paired_observation
 from test_purchase_cost_multi_field_postgres import capture
@@ -34,12 +35,26 @@ pytestmark = pytest.mark.skipif(
         "occupied_different",
         "occupied_uncertain",
         "occupied_integrity",
+        "explicit_occupied_different",
+        "explicit_occupied",
+        "explicit_occupied_uncertain",
+        "explicit_occupied_integrity",
+        "explicit_occupied_missing_image",
+        "explicit_occupied_wrong_gallery",
+        "explicit_occupied_unbound",
+        "explicit_occupied_stale",
+        "explicit_occupied_multiple",
+        "explicit_occupied_collect_pack",
+        "explicit_occupied_mixed_photos",
+        "explicit_occupied_shared_back",
         "text_automatic_uncertain",
     ],
 )
-def test_legacy_field_rebuild_proves_history_and_still_requires_all_pairs(
+def test_pending_field_requires_all_pairs_and_never_reassigns_occupied_items(
     client, monkeypatch, change
 ):
+    explicit = change.startswith("explicit_")
+    change = change.removeprefix("explicit_")
     owner = UUID(register(client))
     response = client.post(
         "/v1/portfolio/items",
@@ -61,7 +76,7 @@ def test_legacy_field_rebuild_proves_history_and_still_requires_all_pairs(
     item = UUID(response.json()["id"])
     (get_settings().resolved_upload_dir / "fusion.jpg").write_bytes(b"bound-observer-fixture")
     original = capture().model_dump(mode="json")
-    if change in ("removed", "missing_image", "occupied", "occupied_different", "occupied_uncertain", "occupied_integrity"):
+    if change in ("removed", "missing_image") or change.startswith("occupied"):
         other = capture(1).lines[0].model_dump(mode="json")
         original["lines"].append(other)
         original["displayed_total"] = "21.00"
@@ -87,8 +102,19 @@ def test_legacy_field_rebuild_proves_history_and_still_requires_all_pairs(
     if change == "removed":
         current["lines"].pop()
         current["displayed_total"] = "11.00"
-    if change == "missing_image":
+    if change in ("missing_image", "occupied_missing_image"):
         current["lines"][1]["image_urls"] = []
+    if change == "occupied_multiple":
+        current["lines"][1]["quantity"] = 2
+        current["displayed_total"] = "31.00"
+    if change == "occupied_collect_pack":
+        current.update(
+            shipping=None, shipping_method="sf_collect", displayed_total="20.00",
+            paid_total="20.00", shipping_card_counts={current["lines"][1]["item_id"]: 2},
+        )
+    if change == "occupied_stale":
+        current["fetched_at"] = "2025-09-01T23:59:59Z"
+        current["lines"][1]["title"] += " Old listing"
 
     observed = []
 
@@ -98,13 +124,28 @@ def test_legacy_field_rebuild_proves_history_and_still_requires_all_pairs(
             raise TimeoutError("fixture")
         d = paired_observation(card, line, order_hash)
         if change.startswith("occupied") and line["item_id"] == original["lines"][1]["item_id"]:
-            if change in ("occupied_different", "occupied_integrity"):
+            if change not in ("occupied", "occupied_uncertain"):
+                gallery = dict(
+                    source_url=canonical_public_item_url(line["item_url"]),
+                    image_urls=[line["image_urls"][0], "https://images.cardhobby.com/back.jpg"],
+                )
+                d["gallery"] = gallery
+                d["evidence_binding"]["gallery_sha256"] = digest(gallery)
+                d["evidence_binding"]["candidate_sha256"] = [
+                    "c" * 64, ("b" if change == "occupied_shared_back" else "d") * 64,
+                ]
                 for f in d["observations"]["candidate_fields"]:
                     if f["kind"] == "card_number":
                         f["text"] = f["value"] = "Other-18"
                 d = {**d, "verdict": "different", "reasons": ["printed_card_number_conflict"]}
                 if change == "occupied_integrity":
                     d = {**d, "verdict": "uncertain", "reasons": ["repair_dropped_identity_observation"]}
+                if change == "occupied_wrong_gallery":
+                    gallery["image_urls"][1] = "https://images.cardhobby.com/changed.jpg"
+                if change == "occupied_mixed_photos":
+                    d["observations"]["front_back_consistent"] = False
+                if change == "occupied_unbound":
+                    d = dict(source="cost_visual_inference", verdict="different", confidence=".99")
             elif change == "occupied_uncertain":
                 d = {**d, "verdict": "uncertain", "reasons": ["independent_finish_unconfirmed"]}
         if change == "text_automatic_uncertain":
@@ -130,6 +171,11 @@ def test_legacy_field_rebuild_proves_history_and_still_requires_all_pairs(
                 ("/uploads/fusion.jpg", item),
             )
             service = PurchaseCostService()
+            if change == "occupied_collect_pack":
+                await conn.execute(
+                    "INSERT INTO cardhobby_account(owner_id,collect_shipping_default) VALUES(%s,18)",
+                    (owner,),
+                )
             await service.sync(conn, owner, [OrderCapture.model_validate(original)])
             if change.startswith("occupied"):
                 unit = await (
@@ -148,19 +194,22 @@ def test_legacy_field_rebuild_proves_history_and_still_requires_all_pairs(
                     "INSERT INTO cardhobby_cost_assignment(owner_id,collection_item_id,unit_id,evidence_hash,confirmation,transaction_id,evidence,card_price,shipping,confidence) VALUES(%s,%s,%s,%s,'automatic',%s,%s,10,0,1)",
                     (owner, other_item, unit["id"], unit["evidence_hash"], tx["id"], Jsonb({})),
                 )
+            scope = dict(
+                source="cost_candidate_field", status="incomplete",
+                pending_order_ids=[original["external_order_id"]],
+            )
+            if explicit:
+                scope.update(scope_version=2, pending_item_refs=[
+                    dict(order_id=original["external_order_id"], item_id=line["item_id"])
+                    for line in original["lines"]
+                ])
             await conn.execute(
                 "INSERT INTO cardhobby_cost_visual_inference(owner_id,collection_item_id,fingerprint,decision) VALUES(%s,%s,%s,%s)",
                 (
                     owner,
                     item,
                     FIELD_GATE_KEY,
-                    Jsonb(
-                        dict(
-                            source="cost_candidate_field",
-                            status="incomplete",
-                            pending_order_ids=[original["external_order_id"]],
-                        )
-                    ),
+                    Jsonb(scope),
                 ),
             )
             result = await service.resolve_search(
@@ -179,6 +228,7 @@ def test_legacy_field_rebuild_proves_history_and_still_requires_all_pairs(
             ).fetchone()
             if change in ("complete", "occupied_different"):
                 assert result["status"] == "recorded", result
+                assert result["recorded"]["item_id"] == original["lines"][0]["item_id"]
                 assert len(transactions) == 1 and gate is None
             else:
                 assert result["status"] == "unmatched", result
@@ -203,6 +253,15 @@ def test_legacy_field_rebuild_proves_history_and_still_requires_all_pairs(
                     )
                 ).fetchall()
             if change.startswith("occupied"):
+                if change in ("occupied_missing_image", "occupied_multiple", "occupied_stale", "occupied_collect_pack"):
+                    assert original["lines"][1]["item_id"] not in observed
+                if change == "occupied":
+                    assert not await (await conn.execute(
+                        """SELECT 1 FROM cardhobby_cost_visual_inference WHERE owner_id=%s
+                           AND collection_item_id=%s AND decision->>'verdict'='same'
+                           AND decision->'evidence_binding'->>'item_id'=%s""",
+                        (owner, item, original["lines"][1]["item_id"]),
+                    )).fetchone()
                 assert len(await (await conn.execute(
                     "SELECT id FROM card_transaction WHERE collection_item_id=%s", (other_item,)
                 )).fetchall()) == 1

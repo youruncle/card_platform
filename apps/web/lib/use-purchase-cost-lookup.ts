@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getCostSearchPlan, type CostSearchResult } from "./api";
+import { getCostSearchPlan, type CostCandidate, type CostSearchResult } from "./api";
 import { CardHobbyConnectionError, CardHobbyLoginError, searchCardHobbyOrders, resolveCostSearchWithFallback } from "./cardhobby-cost-search";
 
 export type CostLookupState = {
@@ -21,6 +21,13 @@ type LookupSession = {
 };
 
 const completedStatuses = new Set(["recorded", "not_found", "incomplete", "unmatched", "skipped"]);
+
+export function recordedCostMessage(candidate: CostCandidate) {
+  const amount = `¥${candidate.total_cost}`;
+  if (candidate.match_basis === "corroborated") return `已综合匹配并录入 ${amount}，依据见订单快照`;
+  if (candidate.match_method === "inferred") return `已推测匹配并录入 ${amount}，请核对订单快照`;
+  return `已自动填入购入成本 ${amount}`;
+}
 
 export function usePurchaseCostLookup(ownerId: string | null, onRecorded: (itemId: string, result: CostSearchResult) => void) {
   const [snapshot, setSnapshot] = useState<{ownerId: string | null; lookups: Record<string, CostLookupState>}>({ownerId, lookups: {}});
@@ -84,7 +91,7 @@ export function usePurchaseCostLookup(ownerId: string | null, onRecorded: (itemI
           : completedStatuses.has(received.status) ? received.status as CostLookupState["status"] : "error";
         const result = {...received, status, candidates: received.status === "needs_confirmation" ? eligible : received.candidates};
         const message = status === "recorded"
-          ? (result.recorded ? `${result.recorded.match_method === "inferred" ? "已推测匹配，请核对订单快照；购入成本" : "已自动填入购入成本"} ¥${result.recorded.total_cost}` : "购入成本已录入")
+          ? (result.recorded ? recordedCostMessage(result.recorded) : "购入成本已录入")
           : result.reason || (status === "needs_confirmation" ? "发现相同卡片的多笔购买记录，请选择对应订单" : "本次未获取到购入成本");
         update({status, message, result, label});
         if (status === "recorded" && current()) {

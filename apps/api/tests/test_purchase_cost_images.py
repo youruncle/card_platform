@@ -1,6 +1,7 @@
 """Purchase-only observation contract: version evidence never means a ledger write."""
 
 import hashlib
+from uuid import uuid4
 import pytest
 from card_platform.purchase_cost_images import (
     FieldObservation,
@@ -242,8 +243,8 @@ async def test_service_uses_all_photos_and_records_uncertainty_without_legacy_fa
     monkeypatch.setattr(service, "incomplete_field", incomplete)
     result = await service.observe_purchase_field(
         Conn(),
-        "owner",
-        "card",
+        uuid4(),
+        uuid4(),
         {},
         [
             dict(
@@ -320,7 +321,7 @@ async def test_resolution_keeps_stage_trace_for_unmatched_and_does_not_report_co
         return {"status": "unmatched", "reason": "fixture"}
 
     monkeypatch.setattr(service, "_resolve_search", resolve)
-    result = await service.resolve_search(None, "owner", "item", [], True)
+    result = await service.resolve_search(None, uuid4(), uuid4(), [], True)
     assert result["trace"]["recall"]["complete"]
     assert result["trace"]["verification"]["issues"]
     assert result["trace"]["commit"]["written"] is False
