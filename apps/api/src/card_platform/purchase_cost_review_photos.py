@@ -8,7 +8,9 @@ import numpy as np
 from PIL import Image
 
 from card_platform.image_geometry import geometric_alignment
-from card_platform.purchase_cost_images import MAX_BYTES, digest, observation_binding, validate_photo
+from card_platform.purchase_cost_images import (
+    MAX_BYTES, digest, observation_binding, printed_key, validate_photo,
+)
 
 
 def photo_bytes(path, expected=None, *, max_bytes=MAX_BYTES):
@@ -168,6 +170,14 @@ class ReviewPhotos:
         result = comparison(stock, photos)
         if stock and hashes and not photos:
             result['comparison_status'] = 'unverified'
+        if product and result['comparison_status'] == 'ready':
+            # These readings may veto an inferred repeat, never authorize one.
+            printed = [f for f in product['observations'].get('fields', ())
+                       if f['origin'] == 'printed' and roles.get(f['photo']) in ('front', 'back', 'detail')]
+            result['printed_edition'] = {
+                kind: sorted({printed_key(kind, f['value']) for f in printed if f['kind'] == kind})
+                for kind in ('card_number', 'parallel')
+            }
         if result['comparison_status'] == 'ready':
             front_hash = result['comparison_image_url'].rsplit('/', 1)[1]
             target = self.upload_dir / card['image_front_url'].removeprefix('/uploads/')

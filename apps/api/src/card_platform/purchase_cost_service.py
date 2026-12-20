@@ -143,6 +143,28 @@ def corroborated_photos(line, decision):
         return []
 
 
+def cached_repeat(archive, card, options, candidates, peers):
+    """Use local proof for a repeated listing only when it covers the entire field."""
+    from card_platform.purchase_cost_allocation import repeated_finish
+    from card_platform.purchase_cost_review_photos import ReviewPhotos, photo_bytes
+
+    sources = {c['unit_id']: c for c in candidates if c.get('product_evidence')
+               and not c.get('field_review_only') and not c.get('rejection_only')}
+    if (len(sources) != len(candidates) or set(sources) != {o['unit_id'] for o in options}
+            or any(o['missing'] != ['库存未确认平行'] for o in options)):
+        return False
+    uploads = get_settings().resolved_upload_dir
+    front = card['image_content_hashes'].get('front')
+    if not front or not photo_bytes(uploads / card['image_front_url'].removeprefix('/uploads/'), front):
+        return False
+    photos = ReviewPhotos(archive, uploads)
+    bound = []
+    for option in options:
+        line = sources[option['unit_id']]
+        bound.append({**option, **photos.bind(card, option, line, line['product_evidence'])})
+    return repeated_finish(card, bound, peers)
+
+
 def product_evidence_needed(archive, card, line, match, knowledge):
     if (match['automatic'] or not match['recalled']
             or is_sketch_card(card.get('insert_name'))
@@ -823,8 +845,7 @@ class PurchaseCostService:
             trace["recall"].update(keywords=plan["keywords"],plan_status=plan["status"])
             if plan["status"] == "skipped":
                 return {'status': "skipped", 'reason': plan["reason"], 'candidates': [], 'rejected': []}
-            if orders:
-                await self.sync(conn, owner_id, orders)
+            synced = await self.sync(conn, owner_id, orders) if orders else {"orders": []}
             visual_summary = {}
             if complete and orders:
                 await self.prepare_bundle_inference(conn,owner_id,item_id,orders)
@@ -863,6 +884,13 @@ class PurchaseCostService:
                     reason = '还有候选商品图待核验，可重新发起只读查询继续处理。原成本未修改'
                 return {'status': 'unmatched','candidates': [],'rejected': [],'verification_issues': visual_summary['issues'],
                             'reason': reason}
+            if (not preview_only and len(eligible) != 1 and preview["candidates"]
+                    and all(o["status"] != "stale" for o in synced["orders"])):
+                from card_platform.purchase_cost_review import record_repeat
+                chosen = await record_repeat(conn, owner_id, self, item_id, preview["candidates"])
+                if chosen:
+                    return dict(status="recorded", candidates=[], rejected=[], recorded=chosen,
+                                reason="同款多购，已按分配到的单件实付价和运费录入，可查看订单快照")
             if len(eligible) > 1:
                 return {'status': "needs_confirmation", 'candidates': eligible, 'rejected': [],
                             'reason': "发现多件同款购买记录，请选择与这张卡对应的一件"}
@@ -1163,6 +1191,15 @@ class PurchaseCostService:
             # A visual field (or its retry) must account for weak recalled
             # identities too. Leave the existing pure text matching policy alone.
             unresolved.extend(weak_identities)
+        # Reuse verified originals for a complete repeat group. The locked
+        # allocation still decides whether the target can receive any unit.
+        if (candidates and not previous_gate and not unresolved and preview['candidates']
+                and all(o['missing'] == ['库存未确认平行'] for o in preview['candidates'])):
+            from card_platform.purchase_cost_review import repeat_peers
+            peers = await repeat_peers(conn, owner_id) if len(candidates) == 1 else set()
+            if (len(candidates) > 1 or peers) and await asyncio.to_thread(
+                    cached_repeat, archive, card, preview['candidates'], candidates, peers):
+                return {'attempted': 0, 'issues': [], 'cached_repeat': True}
         # A crowded field is reviewed in durable bounded steps, never truncated
         # and called unique. The observer queues remaining pairs explicitly.
         if not candidates or not card.get('image_front_url'):
@@ -1519,12 +1556,16 @@ class PurchaseCostService:
                         job['succeeded'] += int(resolved['status'] == 'recorded')
                     else:
                         preview = await self.candidates(conn, job["owner_id"], item_id)
+                        from card_platform.purchase_cost_review import record_repeat
                         candidates = [candidate for candidate in preview["candidates"] if candidate["automatic"]]
                         if len(candidates) == 1:
                             candidate = candidates[0]
                             await self.confirm(conn, job["owner_id"], item_id,
                                 UUID(candidate["unit_id"]), candidate["evidence_hash"], True)
                             outcome["status"] = "recorded"
+                            job["succeeded"] += 1
+                        elif await record_repeat(conn, job["owner_id"], self, item_id, preview["candidates"]):
+                            outcome.update(status="recorded", reason="同款多购，已按分配到的单件实付价和运费录入")
                             job["succeeded"] += 1
                         else:
                             outcome.update(

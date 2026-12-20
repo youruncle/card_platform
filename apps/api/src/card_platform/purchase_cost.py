@@ -340,16 +340,13 @@ def _specific_product_alias(alias: str, product: str | None) -> bool:
     )
 
 
-def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = None, *, visual_evidence: dict | None = None) -> dict:
-    knowledge = knowledge or KnowledgeResolver()
-    identity = prepared_purchase_identity(card, knowledge)
-    sketch = is_sketch_card(identity.insert)
+def purchase_identity_listing(title: str) -> str:
     # A trailing consignor/warehouse label is not a card subject or insert.
     # Keep the original title in the order snapshot; only identity parsing uses
     # this narrowly delimited seller suffix removal.
     identity_listing = re.sub(
         r"((?:卡品|品相|微瑕|瑕疵)如图)/大头/【[A-Za-z]】\s*$",
-        r"\1", line["title"],
+        r"\1", title,
     )
     # This delimited consignor reference is not a printed serial fraction.
     # Preserve fractions elsewhere and the original order title for audit.
@@ -357,6 +354,14 @@ def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = No
         r"(/(?:瑕疵见详图|瑕疵如图|微瑕见详图|卡品如图))/(?=[a-z0-9\u4e00-\u9fff]{0,49}[a-z\u4e00-\u9fff])[a-z0-9\u4e00-\u9fff]{1,50}/[a-z]?\d{1,5}[a-z]?\s*$",
         r"\1", identity_listing, flags=re.I,
     )
+    return identity_listing
+
+
+def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = None, *, visual_evidence: dict | None = None) -> dict:
+    knowledge = knowledge or KnowledgeResolver()
+    identity = prepared_purchase_identity(card, knowledge)
+    sketch = is_sketch_card(identity.insert)
+    identity_listing = purchase_identity_listing(line["title"])
     title = normalize_text(identity_listing)
     raw_title = unicodedata.normalize("NFKC", identity_listing).casefold()
     reasons, conflicts, missing = [], [], []

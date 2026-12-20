@@ -183,3 +183,61 @@ def test_wrong_artwork_vetoes_even_exact_match_and_missing_proof_cannot_confirm(
     for fields in [dict(artwork_supported=False), dict(artwork_supported=None)]:
         row = allocate({'a': card(1)}, {'a': [unit('1', **fields)]})['a']
         assert not row['suggested_unit_id'] and not any(c['can_confirm'] for c in row['candidates'])
+
+
+def repeated(key, *, finish="三色折射", **fields):
+    anchors = ["球员姓名或知识库别名一致", "年份一致", "品牌一致", "产品一致"]
+    defaults = dict(automatic=False, reasons=anchors, missing=["库存未确认平行"],
+                    title=f"2024 Topps Chrome Player Base {finish}/瑕疵见详图/123寄售/{key}")
+    return unit(key, **{**defaults, **fields})
+
+
+def test_repeat_listing_draw_is_stable_price_blind_and_keeps_unit_evidence():
+    offers = [repeated("35", order_id="one", card_price="2.00", total_cost="3.00"),
+              repeated("36", order_id="one", card_price="8.00", total_cost="9.00")]
+    picked = set()
+    for i in range(20):
+        key = f"stock-{i}"
+        row = allocate({key: card(i)}, {key: offers})[key]
+        assert row["tier"] == "high" and "同款多购" in row["reason"]
+        choice = row["candidates"][0]
+        assert choice["allocation_method"] == "interchangeable" and choice["repeat_count"] == 2
+        assert choice["match_method"] == "inferred" and choice["missing"] == ["库存未确认平行"]
+        assert choice["unit_id"] == row["suggested_unit_id"]
+        picked.add(choice["unit_id"])
+        assert choice["total_cost"] == next(c["total_cost"] for c in offers if c["unit_id"] == choice["unit_id"])
+        assert row == allocate({key: card(i)}, {key: offers[::-1]})[key]
+        repriced = [{**o, "card_price": "5.00", "total_cost": "6.00"} for o in offers]
+        assert allocate({key: card(i)}, {key: repriced})[key]["suggested_unit_id"] == choice["unit_id"]
+    assert picked == {"35", "36"}
+
+
+@pytest.mark.parametrize("change", [
+    {"finish": "Ice 碎冰折射"}, {"comparison_status": "missing_order"}, {"artwork_supported": False},
+    {"missing": ["库存未确认平行", "购买候选尚未完整核验"]}, {"missing": ["平行完整名称"]},
+    {"soft_differences": ["年份"]}, {"order_paid_total": None}, {"bundle_index": 1},
+    {"shipping_method": "sf_collect"}, {"reasons": ["产品一致"]}, {"snapshot_at": None},
+    {"visual_inference": {"verdict": "different"}}, {"conflicts": ["版本冲突"]},
+    {"title": "2024 Topps Chrome Player Base 三色折射/150"}, {"unit_id": "35"},
+])
+def test_repeat_requires_two_distinct_supported_units_of_one_edition(change):
+    second = {**repeated("36"), **change} if "finish" not in change else repeated("36", **change)
+    row = allocate({"a": card(1)}, {"a": [repeated("35"), second]})["a"]
+    assert row["tier"] != "high"
+
+
+@pytest.mark.parametrize("extra", [
+    {"grade_company": "PSA"}, {"serial_number": 10}, {"serial_total": 150},
+    {"is_autograph": True}, {"parallel_name": "Purple"}, {"is_memorabilia": True},
+])
+def test_repeat_does_not_override_a_distinct_stock_identity(extra):
+    row = allocate({"a": card(1, **extra)}, {"a": [repeated("35"), repeated("36")]})["a"]
+    assert row["tier"] != "high"
+
+
+def test_repeat_must_not_take_the_only_unit_of_a_confirmed_finish():
+    cards = {"a": card(1), "b": card(2, parallel_name="Tri Color")}
+    offers = {"a": [repeated("35"), repeated("36")], "b": [unit("35")]}
+    result = allocate(cards, offers)
+    assert result["b"]["suggested_unit_id"] == "35"
+    assert result["a"]["suggested_unit_id"] == "36"

@@ -19,6 +19,9 @@ from card_platform.purchase_cost_visual import load_purchase_visual_reviews
 from card_platform.repository import ConflictError
 
 
+ALLOCATION_VERSION = 'global-purchase-v3'
+
+
 class ReviewLines:
     """Avoid full identity scoring for unrelated products in the account-wide scan.
 
@@ -98,6 +101,18 @@ async def _observations(conn, owner):
     return by_card
 
 
+async def repeat_peers(conn, owner):
+    """Previously proven siblings, never a list of assignable units."""
+    rows = await conn.execute(
+        """SELECT a.evidence->'repeat_peers' AS peers
+           FROM cardhobby_cost_assignment a
+           JOIN cardhobby_purchase_unit u ON u.id=a.unit_id AND u.owner_id=a.owner_id
+           JOIN cardhobby_purchase_order o ON o.id=u.order_id AND o.owner_id=a.owner_id
+           WHERE a.owner_id=%s AND a.confirmation='automatic' AND a.evidence ? 'repeat_peers'
+             AND u.active AND o.evidence_hash=a.evidence_hash AND o.errors='[]'::jsonb""", (owner,))
+    return {key for row in await rows.fetchall() for key in row['peers']}
+
+
 @scoped_purchase_cost_knowledge
 async def review(conn, owner, service, *, lock=False):
     query = service.CARD_QUERY + """
@@ -144,14 +159,15 @@ async def review(conn, owner, service, *, lock=False):
                     option['missing'] = [*option['missing'], '购买候选尚未完整核验']
             choices[key] = options
 
-    plan = allocate(cards, choices, automatic_available=not notice)
-    revision = fingerprint(['global-purchase-v2', owner, cards, plan, notice])
+    plan = allocate(cards, choices, automatic_available=not notice, repeat_peers=await repeat_peers(conn, owner))
+    revision = fingerprint([ALLOCATION_VERSION, owner, cards, plan, notice])
     if not lock:
         # Hash and persist complete evidence, but keep internal model observations
         # out of the page that lists the entire account.
         for row in plan.values():
             for option in row['candidates']:
                 option.pop('visual_review', None)
+                option.pop('repeat_key', None)
                 if decision := option.get('visual_inference'):
                     option['visual_inference'] = {k: decision.get(k) for k in ('verdict', 'confidence', 'reasons')}
     result = [
@@ -192,19 +208,49 @@ async def commit_review(conn, owner, service, revision, *, selections=None, limi
         if plan['revision'] != revision:
             raise ConflictError('库存或订单已变化，整批未入账，请刷新后复核')
         selected = _selected(plan['rows'], selections, limit)
-        # A manual transaction may have committed while the inventory query waited
-        # for its row lock. Re-read the ledger in a fresh statement after locking.
-        ids = [UUID(row['item_id']) for row, _ in selected]
-        if ids and await (await conn.execute(
-            'SELECT 1 FROM card_transaction WHERE collection_item_id=ANY(%s) LIMIT 1', (ids,)
-        )).fetchone():
-            raise ConflictError('已有手工交易，整批未入账，请刷新后复核')
-        automatic = 0
-        for row, option in selected:
-            recommended = option['unit_id'] == row['suggested_unit_id']
-            automatic += int(recommended)
-            snapshot = dict(option, review_revision=revision, inventory_label=row['label'],
-                            suggested_unit_id=row['suggested_unit_id'], automatic=recommended,
-                            allocation_version='global-purchase-v2')
-            await service.record_cost(conn, owner, UUID(row['item_id']), snapshot, recommended)
-        return dict(recorded=len(selected), automatic=automatic)
+        return await _record_selected(conn, owner, service, revision, selected)
+
+
+async def _record_selected(conn, owner, service, revision, selected):
+    # A manual transaction may have committed while the inventory query waited
+    # for its row lock. Re-read the ledger in a fresh statement after locking.
+    ids = [UUID(row['item_id']) for row, _ in selected]
+    if ids and await (await conn.execute(
+        'SELECT 1 FROM card_transaction WHERE collection_item_id=ANY(%s) LIMIT 1', (ids,)
+    )).fetchone():
+        raise ConflictError('已有手工交易，整批未入账，请刷新后复核')
+    automatic = 0
+    for row, option in selected:
+        recommended = option['unit_id'] == row['suggested_unit_id']
+        automatic += int(recommended)
+        snapshot = dict(option, review_revision=revision, inventory_label=row['label'],
+                        suggested_unit_id=row['suggested_unit_id'], automatic=recommended,
+                        allocation_version=ALLOCATION_VERSION)
+        if snapshot.pop('repeat_key', None) and recommended and snapshot['repeat_count'] > 1:
+            snapshot['repeat_peers'] = [c['repeat_key'] for c in row['candidates']
+                                        if c['unit_id'] != option['unit_id']]
+        await service.record_cost(conn, owner, UUID(row['item_id']), snapshot, recommended)
+    return dict(recorded=len(selected), automatic=automatic)
+
+
+async def record_repeat(conn, owner, service, item_id, candidates):
+    """Use the same allocation as review, only for the current lookup's empty item."""
+    fresh = {(c['unit_id'], c['evidence_hash']) for c in candidates
+             if not c.get('bundle_index') and (c['automatic'] or c['missing'] == ['库存未确认平行'])}
+    if not fresh or (len(fresh) == 1 and not await repeat_peers(conn, owner)):
+        return None
+    async with conn.transaction():
+        await owner_lock(conn, owner)
+        plan = await review(conn, owner, service, lock=True)
+        if not plan['automatic_available']:
+            return None
+        row = next((r for r in plan['rows'] if r['item_id'] == str(item_id)), None)
+        if not row or row['tier'] != 'high':
+            return None
+        option = row['candidates'][0]
+        if (not option.get('repeat_count') or option['unit_id'] != row['suggested_unit_id']
+                or any((o['unit_id'], o['evidence_hash']) not in fresh
+                       for o in row['candidates'] if o['can_confirm'])):
+            return None
+        await _record_selected(conn, owner, service, plan['revision'], [(row, option)])
+        return {k: v for k, v in option.items() if k != 'repeat_key'}

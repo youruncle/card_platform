@@ -1,5 +1,7 @@
 """One-to-one purchase allocation for one owner, independent of display pagination."""
+import unicodedata
 from collections import defaultdict, deque
+from random import Random
 
 from card_platform.domain.sketch_identity import is_sketch_card
 
@@ -199,7 +201,7 @@ _PHOTO_GAPS = {
 }
 
 
-def _eligibility(candidate, available, card, seasons):
+def _receipt_gate(candidate, available):
     if not available:
         return False, False, '当前订单范围未核实'
     if candidate.get('conflicts') or candidate.get('currency') != 'CNY' or not candidate.get('evidence_hash'):
@@ -217,6 +219,56 @@ def _eligibility(candidate, available, card, seasons):
     missing = candidate.get('missing', [])
     if '购买候选尚未完整核验' in missing:
         return True, False, '购买候选尚未完整核验'
+    return None
+
+
+def _repeat_key(card, option):
+    from card_platform.purchase_cost_archive import fingerprint
+
+    # A spent unit can attest only to the original sibling and unchanged evidence.
+    return fingerprint([_ordinary_identity(card, ()), option['unit_id'], option['evidence_hash'],
+                        option['comparison_image_url'], option.get('printed_edition')])
+
+
+def repeated_finish(card, options, peers=frozenset()):
+    """Infer cost only when all surviving fronts support one repeated listing edition."""
+    from card_platform.purchase_cost import purchase_identity_listing
+    from card_platform.purchase_cost_matching import has_material_parallel_marker
+    from card_platform.purchase_cost_images import printed_key
+
+    if (not options or (len(options) == 1 and not peers) or card.get('parallel_name') or not _ordinary_identity(card, ())
+            or len({o['unit_id'] for o in options}) != len(options)):
+        return False
+    anchors = {'球员姓名或知识库别名一致', '品牌一致', '产品一致'}
+    if card.get('insert_name'):
+        anchors.add('Insert 一致')
+    titles, finishes = set(), set()
+    for option in options:
+        printed = option.get('printed_edition') or {}
+        finishes.update(printed.get('parallel', ()))
+        if len(finishes) > 1 or set(printed.get('card_number', ())) - {
+            printed_key('card_number', str(card['card_number']))
+        }:
+            return False
+        reasons = set(option.get('reasons', ()))
+        if (_receipt_gate(option, True) or option.get('artwork_supported') is not True
+                or option.get('bundle_index') or option.get('soft_differences')
+                or option.get('missing') != ['库存未确认平行'] or not anchors <= reasons
+                or not reasons.intersection({'年份一致', '标题使用赛季结束年份'})
+                or option.get('seller_title_conflicts') or option.get('visual_inference')):
+            return False
+        title = purchase_identity_listing(option.get('title', ''))
+        titles.add(' '.join(unicodedata.normalize('NFKC', title).casefold().split()))
+    return (len(titles) == 1 and has_material_parallel_marker(titles.pop(), card['product_name'])
+            and (len(options) > 1 or _repeat_key(card, options[0]) in peers))
+
+
+def _eligibility(candidate, available, card, seasons, repeated):
+    if blocked := _receipt_gate(candidate, available):
+        return blocked
+    missing = candidate.get('missing', [])
+    if repeated:
+        return True, True, '多件订单的版本描述一致，正面图案均相符，库存折色未标注，按同款推断成本'
     if candidate.get('automatic'):
         inferred = candidate.get('match_method') == 'inferred' or candidate.get('match_basis') == 'corroborated'
         return True, True, '图片和核心信息支持同款推断' if inferred else '同款证据通过核验'
@@ -239,7 +291,7 @@ def _unit_key(c):
             c.get('bundle_index', 0), c['unit_id'])
 
 
-def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, automatic_available=True):
+def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, automatic_available=True, repeat_peers=frozenset()):
     graph, choices = {}, {}
     claims = defaultdict(set)
     seasons = defaultdict(set)
@@ -252,16 +304,23 @@ def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, autom
                 continue
             if candidate.get('comparison_status') == 'ready' and candidate.get('artwork_supported') is not True:
                 continue
-            unit = candidate['unit_id']
-            allowed, high, why = _eligibility(candidate, automatic_available, cards[key],
-                                               seasons[_checklist(cards[key])])
-            claims[unit].add(key)
-            choices[key].append(dict(candidate, can_confirm=allowed, review_reason=why,
-                                     review_tier='review', allocation_method='manual'))
+            claims[candidate['unit_id']].add(key)
+            choices[key].append(dict(candidate, review_tier='review', allocation_method='manual'))
+        repeated = automatic_available and repeated_finish(cards[key], choices[key], repeat_peers)
+        for option in choices[key]:
+            allowed, high, why = _eligibility(option, automatic_available, cards[key],
+                                               seasons[_checklist(cards[key])], repeated)
+            option.update(can_confirm=allowed, review_reason=why)
+            if repeated:
+                option['repeat_key'] = _repeat_key(cards[key], option)
             if high:
-                graph[key].append(unit)
-                if not candidate.get('automatic'):
-                    choices[key][-1].update(match_method='inferred', inference_warnings=[why])
+                graph[key].append(option['unit_id'])
+                if not option.get('automatic'):
+                    option.update(match_method='inferred', inference_warnings=[why])
+        # Draw among equivalent units independently of price. Seed with the inventory
+        # ID so pagination, a second preview and a locked commit make the same draw.
+        if len(graph[key]) > 1 and _ordinary_identity(cards[key], choices[key]):
+            Random(str(key)).shuffle(graph[key])
     chosen, forced = maximum_assignment(graph)
     interchangeable = set(_interchangeable(cards, graph, choices))
     result = {}
@@ -275,8 +334,14 @@ def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, autom
             if unit not in eligible:
                 continue
             if chosen.get(key) == unit and (key in forced or key in interchangeable):
-                if key not in forced:
-                    method, reason = 'interchangeable', '普通同款按库存和订单顺序分配，取实际单件价'
+                if option.get('repeat_key') or (len(eligible) > 1 and key in interchangeable):
+                    option['repeat_count'] = len(eligible)
+                if option.get('repeat_count') == 1:
+                    method, reason = 'interchangeable', '同款多购，使用已核实组内剩余的一件'
+                elif key not in forced:
+                    method = 'interchangeable'
+                    reason = (f'同款多购，从 {len(eligible)} 件中随机分配一件，按该件实付价入账'
+                              if len(eligible) > 1 else '同款库存共享一件，按该件实付价入账')
                     if not cards[key].get('season_start'):
                         reason = '双方卡图印刷年份和卡号一致，' + reason
                 elif option['competitors'] or len(eligible) > 1:

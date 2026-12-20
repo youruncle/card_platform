@@ -45,12 +45,13 @@ def photo_url(role):
     return f"{REVIEW}/photos/{hashlib.sha256(photo(role)).hexdigest()}"
 
 
-def stock(client, owner, *, zero=False, source=None, front=True, insert="Bounce House"):
+def stock(client, owner, *, zero=False, source=None, front=True, insert="Bounce House", parallel="Gold",
+          player="Test Player"):
     payload = dict(
         owner_id=owner,
         card=dict(
-            player_name="Test Player", brand_name="Topps", product_name="NBA Hoops",
-            season_start=2025, insert_name=insert, parallel_name="Gold", card_number="8721",
+            player_name=player, brand_name="Topps", product_name="NBA Hoops",
+            season_start=2025, insert_name=insert, parallel_name=parallel, card_number="8721",
         ),
     )
     if zero:
@@ -88,19 +89,19 @@ def receipt(n, price="10.00", *, quantity=1):
 def sync(client, owner, *orders, roles=("front",)):
     archive = PurchaseArchive.configured(get_settings(), owner)
     for capture in orders:
-        line = capture["lines"][0]
-        urls = [f"https://images.cardhobby.com/{line['item_id']}-{i}.jpg" for i in range(len(roles))]
-        line["image_urls"] = urls[:1]
-        gallery = dict(source_url=line["item_url"], image_urls=urls)
-        photos = [photo(role) for role in roles]
-        archive.save_gallery(line, gallery, photos)
-        binding = dict(contract=CONTRACT, item_id=line["item_id"], item_url=line["item_url"],
-                       image_hashes=[hashlib.sha256(image).hexdigest() for image in photos])
-        observations = dict(single_card="front" in roles, fields=[],
-                            photos=[dict(index=i, role=role) for i, role in enumerate(roles)])
-        archive.write("runs", fingerprint(["product-index", archive.line_key(line)]),
-                      dict(binding=binding, observations=observations, cost_authorized=False))
-        assert archive.product(line) is not None
+        for line in capture["lines"]:
+            urls = [f"https://images.cardhobby.com/{line['item_id']}-{i}.jpg" for i in range(len(roles))]
+            line["image_urls"] = urls[:1]
+            gallery = dict(source_url=line["item_url"], image_urls=urls)
+            photos = [photo(role) for role in roles]
+            archive.save_gallery(line, gallery, photos)
+            binding = dict(contract=CONTRACT, item_id=line["item_id"], item_url=line["item_url"],
+                           image_hashes=[hashlib.sha256(image).hexdigest() for image in photos])
+            observations = dict(single_card="front" in roles, fields=[],
+                                photos=[dict(index=i, role=role) for i, role in enumerate(roles)])
+            archive.write("runs", fingerprint(["product-index", archive.line_key(line)]),
+                          dict(binding=binding, observations=observations, cost_authorized=False))
+            assert archive.product(line) is not None
     result = client.post("/v1/purchase-cost/sync", json={"orders": orders})
     assert result.status_code == 200, result.text
 
@@ -481,3 +482,144 @@ def test_wrong_front_blocks_a_perfect_title_even_with_working_photo_urls(client)
     current = review(client)
     assert current["rows"][0]["candidates"] == []
     assert_cannot_record(client, card, current, option)
+
+
+def two_listings():
+    capture = receipt(1, "2.00")
+    capture["lines"].append(receipt(2, "5.00")["lines"][0])
+    capture["displayed_total"] = capture["paid_total"] = "8.00"
+    for i, line in enumerate(capture["lines"], 35):
+        line["title"] = f"2025 Topps NBA Hoops Test Player Base 三色折射/瑕疵见详图/123寄售/{i}"
+    return capture
+
+
+def test_repeated_parallel_in_one_order_auto_records_one_real_unit_and_its_fee(client):
+    owner = register(client)
+    card = stock(client, owner, insert=None, parallel=None)
+    capture = two_listings()
+    sync(client, owner, capture)
+    data = review(client)
+    row, = data["rows"]
+    assert row["tier"] == "high", [(o["reasons"], o["missing"]) for o in row["candidates"]]
+    assert review(client) == data
+    assert auto(client, data).json() == {"recorded": 1, "automatic": 1}
+    saved = audit(client, card)
+    evidence = saved["evidence"]
+    assert saved["confirmation"] == "automatic"
+    assert evidence["unit_id"] == row["suggested_unit_id"]
+    assert evidence["repeat_count"] == 2 and evidence["comparison_image_url"] == photo_url("front")
+    assert evidence["card_price"] == {"920001": "2.00", "920002": "5.00"}[evidence["item_id"]]
+    assert evidence["shipping"] == "0.50" and len(transactions(client, card)) == 1
+    assert auto(client, data).status_code == 409
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_completed_search_records_target_repeat_only(client, monkeypatch, refresh):
+    from card_platform.purchase_cost_service import PurchaseCostService
+
+    async def no_remote_images(*args, **kwargs):
+        pytest.fail("The bound repeat group should use the existing local gallery")
+
+    monkeypatch.setattr(PurchaseCostService, "observe_purchase_field", no_remote_images)
+    owner = register(client)
+    target = stock(client, owner, insert=None, parallel=None)
+    other = stock(client, owner, player="Other Player")
+    capture = two_listings()
+    unrelated = receipt(3)
+    unrelated["lines"][0]["title"] = unrelated["lines"][0]["title"].replace("Test Player", "Other Player")
+    sync(client, owner, capture, unrelated)
+    before = review(client)
+    assert len(before["rows"]) == 2 and all(row["tier"] == "high" for row in before["rows"])
+    target_row = next(row for row in before["rows"] if row["item_id"] == target)
+    response = client.post(f"/v1/purchase-cost/items/{target}/search-result",
+                           json={"orders": [capture], "complete": True, "refresh": refresh})
+    result = response.json()
+    assert result["status"] == "recorded", result.get("reason")
+    assert result["trace"]["commit"]["written"]
+    assert result["recorded"]["unit_id"] == target_row["suggested_unit_id"]
+    assert audit(client, target)["evidence"]["repeat_count"] == 2
+    assert len(transactions(client, target)) == 1 and not transactions(client, other)
+
+
+def test_additional_plausible_different_edition_blocks_repeat_inference(client):
+    owner = register(client)
+    stock(client, owner, insert=None, parallel=None)
+    sync(client, owner, two_listings(), receipt(3))
+    data = review(client)
+    assert data["rows"][0]["tier"] == "review"
+    assert auto(client, data).json() == {"recorded": 0, "automatic": 0}
+
+
+def test_synced_job_writes_a_single_repeated_purchase_with_real_evidence(client):
+    import asyncio
+    from uuid import uuid4
+
+    from test_purchase_cost_postgres import process_steps
+
+    owner = register(client)
+    target = stock(client, owner, insert=None, parallel=None)
+    sync(client, owner, two_listings())
+    job = client.post("/v1/purchase-cost/jobs", json=dict(
+        target=1, scan_limit=10, request_key=str(uuid4()), source_mode="synced"))
+    assert job.status_code == 200
+    asyncio.run(process_steps(1))
+    status = client.get("/v1/purchase-cost/jobs/" + job.json()["id"]).json()
+    assert status["status"] == "completed" and status["succeeded"] == 1
+    assert audit(client, target)["evidence"]["repeat_count"] == 2
+
+
+@pytest.mark.parametrize("blocked", ["old_receipt", "existing_zero", "incomplete"])
+def test_repeat_does_not_write_on_existing_cost_or_stale_or_incomplete_search(client, blocked):
+    owner = register(client)
+    target = stock(client, owner, insert=None, parallel=None, zero=blocked == "existing_zero")
+    capture = two_listings()
+    sync(client, owner, capture)
+    before = transactions(client, target)
+    if blocked == "old_receipt":
+        capture["fetched_at"] = "2025-09-01T00:00:00Z"
+    response = client.post(f"/v1/purchase-cost/items/{target}/search-result",
+                           json={"orders": [capture], "complete": blocked != "incomplete", "refresh": True})
+    assert response.status_code == 200 and not response.json()["trace"]["commit"]["written"]
+    assert transactions(client, target) == before
+    assert audit(client, target) is None
+
+
+def test_separate_lookups_use_both_units_without_reusing_the_first(client, monkeypatch):
+    from card_platform.purchase_cost_service import PurchaseCostService
+
+    async def no_external(*args, **kwargs):
+        raise AssertionError("Existing photo bindings should cover both purchases")
+
+    monkeypatch.setattr(PurchaseCostService, "observe_purchase_field", no_external)
+    owner = register(client)
+    cards = [stock(client, owner, insert=None, parallel=None) for _ in range(2)]
+    capture = two_listings()
+    sync(client, owner, capture)
+    for item in cards:
+        response = client.post(f"/v1/purchase-cost/items/{item}/search-result",
+                               json={"orders": [capture], "complete": True})
+        assert response.json()["status"] == "recorded"
+    saved = [audit(client, card) for card in cards]
+    assert {row["card_price"] for row in saved} == {"2.00", "5.00"}
+    assert len({row["unit_id"] for row in saved}) == 2
+    extra = stock(client, owner, insert=None, parallel=None)
+    assert review(client)["rows"][0]["tier"] == "unmatched"
+    assert not transactions(client, extra)
+
+
+@pytest.mark.parametrize("kind,values", [("card_number", ["8721", "8722"]), ("parallel", ["Ice", "Gold"])])
+def test_conflicting_printed_fields_veto_repeated_seller_titles(client, kind, values):
+    owner = register(client)
+    stock(client, owner, insert=None, parallel=None)
+    capture = two_listings()
+    sync(client, owner, capture)
+    archive = PurchaseArchive.configured(get_settings(), owner)
+    for line, value in zip(capture["lines"], values):
+        key = fingerprint(["product-index", archive.line_key(line)])
+        product = archive.read("runs", key)
+        product["observations"]["fields"] = [
+            dict(photo=0, origin="printed", kind=kind, value=value, text=value),
+        ]
+        archive.write("runs", key, product)
+        assert archive.product(line)
+    assert review(client)["rows"][0]["tier"] == "review"
