@@ -27,7 +27,7 @@ REVIEW = "/v1/purchase-cost/review"
 
 
 def photo(role):
-    colors = {"stock": "navy", "front": "blue", "advertisement": "orange", "unknown": "gray"}
+    colors = {"stock": "navy", "front": "blue", "back": "purple", "advertisement": "orange", "unknown": "gray"}
     data = BytesIO()
     if role in ("stock", "front"):
         # A textured paired card, rotated in the listing. Flat swatches aren't artwork.
@@ -86,7 +86,7 @@ def receipt(n, price="10.00", *, quantity=1):
     return capture
 
 
-def sync(client, owner, *orders, roles=("front",)):
+def sync(client, owner, *orders, roles=("front",), fields=()):
     archive = PurchaseArchive.configured(get_settings(), owner)
     for capture in orders:
         for line in capture["lines"]:
@@ -97,7 +97,7 @@ def sync(client, owner, *orders, roles=("front",)):
             archive.save_gallery(line, gallery, photos)
             binding = dict(contract=CONTRACT, item_id=line["item_id"], item_url=line["item_url"],
                            image_hashes=[hashlib.sha256(image).hexdigest() for image in photos])
-            observations = dict(single_card="front" in roles, fields=[],
+            observations = dict(single_card="front" in roles, fields=list(fields),
                                 photos=[dict(index=i, role=role) for i, role in enumerate(roles)])
             archive.write("runs", fingerprint(["product-index", archive.line_key(line)]),
                           dict(binding=binding, observations=observations, cost_authorized=False))
@@ -404,6 +404,82 @@ def test_image_gaps_block_automatic_and_forged_manual_selection(client, front, r
     # A client can know a valid item id and evidence hash from the individual lookup.
     option, = preview(client, card)["candidates"]
     assert_cannot_record(client, card, data, option)
+
+
+def test_reverse_then_ad_then_front_keep_both_sides_in_snapshot(client):
+    owner = register(client)
+    card = stock(client, owner)
+    sync(client, owner, receipt(1), roles=("back", "advertisement", "front"))
+    data = review(client)
+    choice, = data["rows"][0]["candidates"]
+    # Changing the empty transcript representation breaks existing repeat peer keys.
+    assert choice["printed_edition"] == {"parallel": [], "card_number": []}
+    assert choice["comparison_back_image_url"] == photo_url("back")
+    assert choice["comparison_image_url"] == photo_url("front")
+    assert client.get(photo_url("back")).content == photo("back")
+    assert auto(client, data).json()["automatic"] == 1
+    proof = audit(client, card)["evidence"]
+    assert proof["comparison_back_status"] == "ready" and proof["comparison_back_image_url"] == photo_url("back")
+    assert proof["image_urls"] == [photo_url("back"), photo_url("front")]
+
+
+@pytest.mark.parametrize("lost", ["front", "back"])
+def test_missing_file_does_not_erase_the_other_bound_side(client, lost):
+    owner = register(client)
+    card = stock(client, owner)
+    sync(client, owner, receipt(1), roles=("front", "back", "advertisement"))
+    first = review(client)
+    archive = PurchaseArchive.configured(get_settings(), owner)
+    archive.path("blobs", hashlib.sha256(photo(lost)).hexdigest()).unlink()
+    data = review(client)
+    assert auto(client, first).status_code == 409
+    choice, = data["rows"][0]["candidates"]
+    assert choice["comparison_back_image_url"] == (photo_url("back") if lost == "front" else None)
+    assert choice["comparison_image_url"] == (photo_url("front") if lost == "back" else None)
+    assert choice["can_confirm"] == (lost == "back")
+    assert choice["photo_note"] and not transactions(client, card)
+
+
+def test_conflicting_printed_back_number_is_visible_but_cannot_be_selected(client):
+    owner = register(client)
+    card = stock(client, owner)
+    sync(client, owner, receipt(1), roles=("front", "back"), fields=(
+        dict(photo=1, origin="printed", kind="card_number", value="IP-18", text="No. IP-18"),))
+    data = review(client)
+    row, = data["rows"]
+    assert row["tier"] == "unmatched" and not row["candidates"]
+    excluded, = row["excluded"]
+    assert not excluded["can_confirm"] and not excluded["automatic"]
+    assert "IP-18" in excluded["review_reason"] and "8721" in excluded["review_reason"]
+    assert excluded["comparison_back_image_url"] == photo_url("back")
+    assert_cannot_record(client, card, data, excluded)
+
+
+def test_partial_gallery_cannot_erase_visible_back_conflict_or_reuse_a_lost_reading(client):
+    owner = register(client)
+    stock(client, owner)
+    sync(client, owner, receipt(1), roles=("front", "back", "advertisement"), fields=(
+        dict(photo=1, origin="printed", kind="card_number", value="IP-18", text="No. IP-18"),))
+    archive = PurchaseArchive.configured(get_settings(), owner)
+    archive.path("blobs", hashlib.sha256(photo("advertisement")).hexdigest()).unlink()
+    row, = review(client)["rows"]
+    assert not row["candidates"] and "IP-18" in row["excluded"][0]["review_reason"]
+    archive.path("blobs", hashlib.sha256(photo("back")).hexdigest()).unlink()
+    row, = review(client)["rows"]
+    assert row["tier"] == "review" and not row.get("excluded")
+    assert not row["candidates"][0]["printed_edition"]["card_number"]
+
+
+def test_substituted_back_downgrades_to_manual_even_when_the_front_matches(client):
+    owner = register(client)
+    stock(client, owner)
+    sync(client, owner, receipt(1), roles=("front", "back"))
+    assert review(client)["rows"][0]["tier"] == "high"
+    archive = PurchaseArchive.configured(get_settings(), owner)
+    archive.path("blobs", hashlib.sha256(photo("back")).hexdigest()).write_bytes(photo("unknown"))
+    row, = review(client)["rows"]
+    assert row["tier"] == "review" and row["candidates"][0]["can_confirm"]
+    assert row["candidates"][0]["comparison_back_image_url"] is None
 
 
 def test_first_advertisement_is_skipped_in_favor_of_bound_second_photo(client):

@@ -19,7 +19,7 @@ from card_platform.purchase_cost_visual import load_purchase_visual_reviews
 from card_platform.repository import ConflictError
 
 
-ALLOCATION_VERSION = 'global-purchase-v3'
+ALLOCATION_VERSION = 'global-purchase-v4'
 
 
 class ReviewLines:
@@ -165,7 +165,7 @@ async def review(conn, owner, service, *, lock=False):
         # Hash and persist complete evidence, but keep internal model observations
         # out of the page that lists the entire account.
         for row in plan.values():
-            for option in row['candidates']:
+            for option in [*row['candidates'], *row.get('excluded', ())]:
                 option.pop('visual_review', None)
                 option.pop('repeat_key', None)
                 if decision := option.get('visual_inference'):

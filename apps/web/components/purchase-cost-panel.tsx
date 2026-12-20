@@ -1,7 +1,7 @@
 "use client";
 import React, { useEffect, useRef, useState } from "react";
 import { actCostJob, confirmCost, createCostJob, finishCostSearchStep, getCostAudit, getCostJob, getCostSearchPlan, listCostJobs, type CostAudit, type CostJob, type CostSearchResult, type CostCandidate } from "../lib/api";
-import {orderPhotoSrc, validImage} from "../lib/purchase-cost-photos";
+import {orderPhotoSrc, validImage, verifiedOrderPhotos} from "../lib/purchase-cost-photos";
 import { CardHobbyConnectionError, CardHobbyLoginError, connectCostSearch, searchCardHobbyOrders, resolveCostSearchWithFallback } from "../lib/cardhobby-cost-search";
 import { CardHobbyAccountForm } from "./cardhobby-account-form";
 import { recordedCostMessage } from "../lib/use-purchase-cost-lookup";
@@ -275,7 +275,7 @@ function matchLabel(candidate: CostCandidate) {
   }
 }
 
-function OrderLink({candidate}: {candidate: CostCandidate}) {
+export function OrderLink({candidate}: {candidate: CostCandidate}) {
   // A capture may originate on an order-list page or a specific receipt.
   const source = candidate.source_url?.match(/^https:\/\/(?:www\.)?cardhobby\.com\.cn\/order\/(?:myorders(?:\?page=\d+)?|detail\/(\d+))\/?$/i);
   if (!source || (source[1] && source[1] !== candidate.order_id)) return null;
@@ -300,7 +300,10 @@ const allocationLabels = {
 
 export function OrderEvidenceSnapshot({candidate, onImageFailure}: {candidate:CostCandidate; onImageFailure?: (url: string) => void}) {
   const warnings = [...new Set([...(candidate.inference_warnings ?? []), ...(candidate.missing ?? [])])];
-  const images = [...new Set(candidate.image_urls.map(orderPhotoSrc).filter((url): url is string => !!url))];
+  const {order, orderBack} = verifiedOrderPhotos(candidate);
+  const classified = candidate.comparison_status !== undefined || candidate.comparison_back_status !== undefined;
+  const images = [...new Set(candidate.image_urls.map(orderPhotoSrc)
+    .filter((url): url is string => !!url && (!classified || url === order || url === orderBack)))];
   const captured = candidate.snapshot_at && new Date(candidate.snapshot_at);
   const product = candidate.item_url && /^https:\/\/(?:www\.)?cardhobby\.com\.cn\/market\/item\/\d{1,40}\/?$/i.test(candidate.item_url);
   return <section className="cost-order-snapshot">
@@ -320,6 +323,7 @@ export function OrderEvidenceSnapshot({candidate, onImageFailure}: {candidate:Co
       {!!candidate.competitors && ` · 另有 ${candidate.competitors} 张库存卡共享此候选`}
     </p>}
     {candidate.review_reason && <p>分级依据 · {candidate.review_reason}</p>}
+    {candidate.inventory_label && candidate.photo_note && <p>订单图片 · {candidate.photo_note}</p>}
     {candidate.suggested_unit_id && candidate.suggested_unit_id !== candidate.unit_id &&
       <p>录入时人工改选了其他订单件。</p>}
     {candidate.reasons.length > 0 && <p>匹配依据 · {candidate.reasons.join("、")}</p>}

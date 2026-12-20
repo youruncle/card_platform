@@ -1,5 +1,5 @@
 import {imageVariantPath, type Side} from "../../../packages/card-core/src/capture";
-import {assetUrl, type CostReviewCandidate, type CostReviewRow} from "./api";
+import {assetUrl, type CostCandidate, type CostReviewCandidate, type CostReviewRow} from "./api";
 
 export function validImage(url: string) {
   return /^https:\/\/images\.cardhobby\.com\/[^?#\s\\]+$/i.test(url);
@@ -16,21 +16,29 @@ export function stockPhotoSrc(row: CostReviewRow, side: Side) {
   return assetUrl(imageVariantPath(row.item_id, side, path, "preview"));
 }
 
+export function verifiedOrderPhotos(candidate?: CostCandidate) {
+  const status = candidate?.comparison_status;
+  const front = candidate?.comparison_image_url;
+  const back = candidate?.comparison_back_image_url;
+  const order = (status === "ready" || status === "missing_stock") && front && candidate?.image_urls.includes(front)
+    ? orderPhotoSrc(front) : null;
+  const orderBack = candidate?.comparison_back_status === "ready" && back && back !== front && candidate.image_urls.includes(back)
+    ? orderPhotoSrc(back) : null;
+  return {order, orderBack};
+}
+
 export function comparisonPhotos(row: CostReviewRow, candidate?: CostReviewCandidate) {
   const status = candidate?.comparison_status;
   const stock = status === "missing_stock" || status === "missing_both" ? null : stockPhotoSrc(row, "front");
-  const front = candidate?.comparison_image_url;
-  const order = (status === "ready" || status === "missing_stock") && front && candidate?.image_urls.includes(front)
-    ? orderPhotoSrc(front) : null;
   const missingOrder = !candidate || status === "missing_order" || status === "missing_both";
-  return {stock, order, missingOrder};
+  return {stock, missingOrder, ...verifiedOrderPhotos(candidate)};
 }
 
 export function photoIssue(row: CostReviewRow, candidate: CostReviewCandidate, failed: ReadonlySet<string>) {
   const {stock, order, missingOrder} = comparisonPhotos(row, candidate);
   if (!stock && missingOrder) return "缺少库存和订单正面图，暂不可录入";
   if (!stock) return "缺少库存正面图，暂不可录入";
-  if (!order) return missingOrder ? "缺少订单卡图，暂不可录入" : "订单卡图未核实，暂不可录入";
+  if (!order) return missingOrder ? "缺少订单正面图，暂不可录入" : "订单正面图未核实，暂不可录入";
   if (failed.has(stock) || failed.has(order)) return "对照图加载失败，请刷新后复核";
   return "";
 }

@@ -6,8 +6,9 @@ global.window = dom.window;
 global.document = dom.window.document;
 Object.defineProperty(global, "navigator", {value: dom.window.navigator, configurable: true});
 global.HTMLElement = dom.window.HTMLElement;
+global.CustomEvent = dom.window.CustomEvent;
 const React = global.React = require("react");
-const {render, screen, fireEvent, cleanup, waitFor} = require("@testing-library/react");
+const {render, screen, fireEvent, cleanup, waitFor, within} = require("@testing-library/react");
 const {OrderEvidenceSnapshot} = require("../components/purchase-cost-panel.tsx");
 afterEach(cleanup);
 
@@ -21,6 +22,7 @@ function unit(id, overrides = {}) {
     confidence: "0.95", reasons: ["年份一致"], missing: [], automatic: true,
     review_tier: "high", review_reason: "球员和版本一致", competitors: 0,
     can_confirm: true, allocation_method: "unique", comparison_status: "ready",
+    comparison_back_status: "missing_order", comparison_back_image_url: null,
     comparison_image_url: "https://images.cardhobby.com/card.jpg", ...overrides,
   };
 }
@@ -86,7 +88,7 @@ test("manual alternative adds exactly its evidence to the high-tier batch and re
   ], {refreshed: [row(4)]});
   assert.ok(await screen.findByAltText("#1 库存正面"));
   assert.ok(screen.getByAltText("#1 库存背面"));
-  assert.equal(screen.getByAltText("订单对照图").getAttribute("src"), "https://images.cardhobby.com/card.jpg");
+  assert.equal(screen.getByAltText("订单正面对照图").getAttribute("src"), "https://images.cardhobby.com/card.jpg");
   assert.ok(screen.getByAltText("订单商品快照"));
   await selectBatch();
   assert.equal(posts.length, 0);
@@ -196,11 +198,11 @@ test("missing photos, an unverified ad and a wrong version cannot be selected si
     row(85),
   ]);
   assert.ok(screen.getByText("缺少库存正面图"));
-  assert.ok(screen.getByText("缺少订单卡图"));
+  assert.ok(screen.getByText("缺少订单正面图"));
   assert.equal(button("选用此订单").disabled, true);
   click("查看 #1255 球员 1255");
-  assert.ok(screen.getByText("订单卡图未核实"));
-  assert.equal(screen.queryByAltText("订单对照图"), null);
+  assert.ok(screen.getByText("订单正面图未核实"));
+  assert.equal(screen.queryByAltText("订单正面对照图"), null);
   assert.equal(document.querySelector('img[src*="ad.jpg"]'), null);
   assert.equal(button("选用此订单").disabled, true);
   click("查看 #76 球员 76");
@@ -214,8 +216,9 @@ test("missing photos, an unverified ad and a wrong version cannot be selected si
 
 test("the comparison uses the designated front and accepts only exact protected photo paths", async () => {
   await openQueue([row(1, {candidates: [unit(1, {comparison_image_url: proxy,
+    comparison_back_image_url: "https://images.cardhobby.com/back.jpg", comparison_back_status: "ready",
     image_urls: ["https://images.cardhobby.com/back.jpg", proxy, proxy + "/extra", "//host" + proxy]})]})]);
-  assert.equal(screen.getByAltText("订单对照图").getAttribute("src"), proxy);
+  assert.equal(screen.getByAltText("订单正面对照图").getAttribute("src"), proxy);
   assert.deepEqual(screen.getAllByAltText("订单商品快照").map(img => img.getAttribute("src")),
     ["https://images.cardhobby.com/back.jpg", proxy]);
   assert.equal(button("选用此订单").disabled, false);
@@ -225,8 +228,8 @@ test("broken front and order images drop existing selections, stay blocked after
   await openQueue([row(1), row(2, {candidates: [unit(2, {comparison_image_url: proxy, image_urls: [proxy]})]})]);
   await selectBatch();
   assert.ok(button("确认录入 2 张"));
-  fireEvent.error(screen.getByAltText("订单对照图"));
-  assert.ok(screen.getByText("订单卡图加载失败"));
+  fireEvent.error(screen.getByAltText("订单正面对照图"));
+  assert.ok(screen.getByText("订单正面图加载失败"));
   assert.ok(button("确认录入 1 张"));
   assert.equal(button("选用此订单").disabled, true);
   click("查看 #2 球员 2");
@@ -258,4 +261,110 @@ test("manual selection cannot race a failed load before the browser displays the
   assert.equal(button("选用此订单").disabled, true);
   assert.equal(button("确认录入 0 张").disabled, true);
   assert.equal(posts.length, 0);
+});
+
+const back = "/v1/purchase-cost/review/photos/" + "b".repeat(64);
+const pair = {
+  image_urls: [proxy, back], comparison_image_url: proxy, comparison_back_image_url: back, comparison_back_status: "ready",
+};
+test("both faces stay paired by side and full-size order view switches between verified order photos only", async () => {
+  const {GlobalImageViewer} = require("../components/image-viewer.tsx");
+  render(React.createElement(GlobalImageViewer));
+  await openQueue([row(1, {candidates: [unit(1, pair)]})]);
+  const frontPair = within(screen.getByRole("group", {name: "正面对照"}));
+  const backPair = within(screen.getByRole("group", {name: "背面对照"}));
+  assert.ok(frontPair.getByAltText("#1 库存正面"));
+  assert.equal(frontPair.getByAltText("订单正面对照图").getAttribute("src"), proxy);
+  assert.ok(backPair.getByAltText("#1 库存背面"));
+  fireEvent.click(backPair.getByAltText("订单背面对照图"));
+  assert.equal(screen.getByRole("link", {name: "在新窗口打开原图"}).getAttribute("href"), back);
+  click("查看上一张图片");
+  assert.equal(screen.getByRole("link", {name: "在新窗口打开原图"}).getAttribute("href"), proxy);
+  click("查看下一张图片");
+  assert.equal(screen.getByRole("link", {name: "在新窗口打开原图"}).getAttribute("href"), back);
+});
+
+test("back-only order retains the verified snapshot and note without allowing manual or automatic booking", async () => {
+  const {posts} = await openQueue([row(1, {candidates: [unit(1, {...pair, comparison_status: "missing_order",
+    comparison_image_url: null, image_urls: [back, "https://images.cardhobby.com/advert.jpg"], photo_note:"仅核实到商品背面"})]})]);
+  assert.ok(screen.getByText("缺少订单正面图"));
+  assert.ok(screen.getByText("仅核实到商品背面"));
+  assert.equal(screen.getByAltText("订单背面对照图").getAttribute("src"), back);
+  assert.equal(screen.getByAltText("订单商品快照").getAttribute("src"), back);
+  assert.equal(document.querySelector('img[src*="advert.jpg"]'), null);
+  assert.equal(button("选用此订单").disabled, true);
+  assert.equal(button(/批选高置信/).disabled, true);
+  assert.deepEqual(posts, []);
+});
+
+test("invalid, unverified, duplicate and absent reverse photos never leak across candidates or block good fronts", async () => {
+  await openQueue([row(1, {candidates: [
+    unit(1, pair),
+    unit(2, {...pair, image_urls:[proxy]}),
+    unit(3, {...pair, comparison_back_status:"unverified"}),
+    unit(4, {...pair, comparison_back_image_url:proxy}),
+    unit(5),
+  ]})]);
+  assert.ok(screen.getByAltText("订单背面对照图"));
+  for (const id of [2, 3, 4, 5]) {
+    fireEvent.change(screen.getByLabelText("候选订单"), {target: {value: "unit-" + id}});
+    assert.equal(document.querySelector('img[src="' + back + '"]'), null);
+    assert.equal(screen.queryByAltText("订单背面对照图"), null);
+    assert.ok(screen.getByText(id === 5 ? "缺少订单背面图" : "订单背面图未核实"));
+    assert.equal(button("选用此订单").disabled, false);
+  }
+  click("选用此订单");
+  await screen.findByRole("button", {name: "确认录入 1 张"});
+});
+
+test("failed backs are marked independently and leave the chosen front available", async () => {
+  await openQueue([row(1, {candidates: [unit(1, pair)]})]);
+  await selectBatch();
+  fireEvent.error(screen.getByAltText("订单背面对照图"));
+  fireEvent.error(screen.getByAltText("#1 库存背面"));
+  assert.ok(screen.getByText("订单背面图加载失败"));
+  assert.ok(screen.getByText("库存背面图加载失败"));
+  assert.equal(button("确认录入 1 张").disabled, false);
+  assert.ok(screen.getByAltText("订单正面对照图"));
+});
+
+test("excluded orders show both faces and the printed number conflict without changing selections or counts", async () => {
+  const secondFront = "/v1/purchase-cost/review/photos/" + "c".repeat(64);
+  const secondBack = "/v1/purchase-cost/review/photos/" + "d".repeat(64);
+  const {posts} = await openQueue([
+    row(587, {tier: "unmatched", candidates: [], suggested_unit_id: null, reason: "暂无可用的同款订单件", excluded: [
+      unit(11, {...pair, review_reason: "印刷卡号冲突，库存 7，订单 12", competitors: 2}),
+      unit(12, {...pair, comparison_image_url: secondFront, comparison_back_image_url: secondBack,
+        image_urls: [secondFront, secondBack], review_reason: "印刷卡号冲突，库存 7，订单 15"}),
+    ]}),
+    row(2, {candidates: [unit(2, pair)], excluded: [unit(11)]}),
+  ]);
+  assert.ok(button(/^无候选 1$/));
+  assert.ok(button(/^共享候选 0$/));
+  assert.equal(screen.getByRole("checkbox", {name: "选择 #587"}).disabled, true);
+  const detail = within(screen.getByRole("region", {name: "订单核对"}));
+  assert.ok(detail.getByText(/已排除.*仅供对照/));
+  assert.ok(detail.getByText(/库存 7，订单 12/));
+  assert.equal(detail.getByAltText("订单正面对照图").getAttribute("src"), proxy);
+  assert.equal(detail.getByAltText("订单背面对照图").getAttribute("src"), back);
+  assert.equal(detail.queryByRole("button", {name: "选用此订单"}), null);
+  assert.equal(detail.queryByText(/高置信|匹配评分|总成本/), null);
+  assert.equal(button("确认录入 0 张").disabled, true);
+  await selectBatch();
+  assert.equal(button("确认录入 1 张").disabled, false);
+  fireEvent.error(detail.getByAltText("订单正面对照图"));
+  assert.equal(button("确认录入 1 张").disabled, false);
+  fireEvent.change(detail.getByLabelText("已排除订单"), {target: {value: "unit-12"}});
+  assert.equal(detail.getByAltText("订单正面对照图").getAttribute("src"), secondFront);
+  assert.equal(detail.getByAltText("订单背面对照图").getAttribute("src"), secondBack);
+  assert.ok(detail.getByText(/库存 7，订单 15/));
+  assert.equal(detail.queryByText(/库存 7，订单 12/), null);
+  assert.equal(detail.queryByRole("button", {name: "选用此订单"}), null);
+  click("查看 #2 球员 2");
+  assert.equal(screen.queryByLabelText("已排除订单"), null);
+  assert.ok(screen.getByLabelText("候选订单"));
+  assert.ok(screen.getByAltText("订单正面对照图"));
+  click("确认录入 1 张");
+  await screen.findByText(/已录入 1 张/);
+  assert.deepEqual(posts[0].selections.map(s => s.item_id), ["card-2"]);
 });

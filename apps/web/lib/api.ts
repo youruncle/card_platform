@@ -1155,17 +1155,23 @@ export type CostCandidate = {
   review_tier?: "high" | "review"; review_reason?: string; competitors?: number;
   allocation_method?: "interchangeable" | "unique" | "global" | "manual";
   inventory_label?: string; suggested_unit_id?: string | null;
+  comparison_image_url?: string | null;
+  comparison_status?: "ready" | "missing_stock" | "missing_order" | "missing_both" | "unverified";
+  comparison_back_image_url?: string | null;
+  comparison_back_status?: "ready" | "missing_order" | "unverified";
+  photo_note?: string | null;
 };
-export type CostReviewCandidate = CostCandidate & {
+export type CostReviewCandidate = CostCandidate & Required<Pick<CostCandidate,
+  "comparison_image_url" | "comparison_status" | "comparison_back_image_url" | "comparison_back_status"
+>> & {
   review_tier: "high" | "review"; review_reason: string; competitors: number; can_confirm: boolean;
-  comparison_image_url: string | null;
-  comparison_status: "ready" | "missing_stock" | "missing_order" | "missing_both" | "unverified";
 };
 export type CostReviewRow = {
   item_id: string; display_id: number; label: string;
   image_front_url: string | null; image_back_url: string | null;
   tier: "high" | "review" | "unmatched"; reason: string; suggested_unit_id: string | null;
   candidates: CostReviewCandidate[];
+  excluded?: CostReviewCandidate[];
 };
 export type CostReview = {
   revision: string; rows: CostReviewRow[]; automatic_available: boolean; notice: string;

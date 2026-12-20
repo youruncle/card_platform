@@ -212,6 +212,8 @@ def _receipt_gate(candidate, available):
         return False, False, _PHOTO_GAPS.get(status, '缺少可核对的正面图')
     if any(candidate.get(field) is None for field in ('snapshot_at', 'card_price', 'shipping', 'order_shipping')):
         return False, False, '订单快照或费用不完整'
+    if candidate.get('photo_inferred') or candidate.get('photo_uncertain'):
+        return True, False, candidate.get('photo_uncertain') or '正背面图案相近，请核对订单版本'
     if candidate.get('status') not in ('已完成', '完成') or candidate.get('order_paid_total') is None:
         return True, False, '请核对订单状态和实付金额'
     if candidate.get('shipping_basis', 'order') != 'order' or candidate.get('shipping_method', 'prepaid') != 'prepaid':
@@ -293,6 +295,7 @@ def _unit_key(c):
 
 def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, automatic_available=True, repeat_peers=frozenset()):
     graph, choices = {}, {}
+    excluded = defaultdict(list)
     claims = defaultdict(set)
     seasons = defaultdict(set)
     for card in cards.values():
@@ -301,6 +304,13 @@ def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, autom
         graph[key], choices[key] = [], []
         for candidate in sorted(candidates.get(key, ()), key=_unit_key):
             if not plausible_edition(candidate):
+                continue
+            reason = candidate.get('photo_conflict')
+            if not reason and candidate.get('comparison_status') == 'ready' and candidate.get('artwork_supported') is False:
+                reason = '库存和订单正面图案未通过同款核验'
+            if reason:
+                excluded[key].append(dict(candidate, review_tier='review', review_reason=reason,
+                                          automatic=False, competitors=0, can_confirm=False))
                 continue
             if candidate.get('comparison_status') == 'ready' and candidate.get('artwork_supported') is not True:
                 continue
@@ -361,4 +371,6 @@ def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, autom
         result[key] = dict(tier='high' if suggestion else 'review' if options else 'unmatched',
                            reason=options[0]['review_reason'] if options else no_match,
                            suggested_unit_id=suggestion, candidates=options)
+        if not options and excluded[key]:
+            result[key].update(excluded=excluded[key], reason='已排除未通过同款核验的订单')
     return result

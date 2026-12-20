@@ -608,6 +608,11 @@ class PurchaseImageObserver:
             timeout=15, follow_redirects=False, trust_env=False,
             headers={"User-Agent": "Mozilla/5.0 CardPlatform/1.0", "Accept": "text/html"},
         ) as client:
+            if self.archive:
+                # The archive validates every original URL and caps the gallery at MAX_PHOTOS.
+                restored = await self.archive.restore_gallery(line, lambda url: read_bounded(client, url))
+                if restored is not None:
+                    return restored
             gallery = await self.gallery(client, line)
             images = []
             for url in gallery['image_urls']:

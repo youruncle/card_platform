@@ -8,7 +8,7 @@ import {
 } from "../lib/api";
 import {checkReviewPhotos, comparisonPhotos, photoIssue, stockPhotoSrc} from "../lib/purchase-cost-photos";
 import {openImageViewer} from "./image-viewer";
-import {OrderEvidenceSnapshot} from "./purchase-cost-panel";
+import {OrderEvidenceSnapshot, OrderLink} from "./purchase-cost-panel";
 
 const pageSize = 25;
 const selectionLimit = 50;
@@ -255,7 +255,7 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked: blocke
   }
 
   return <>
-    {!!failed.size && <div className="review-banner warning" role="status">部分图片加载失败，缺少正面对照的卡片已排除。请刷新后重试。</div>}
+    {!!failed.size && <div className="review-banner warning" role="status">部分图片加载失败，刷新可重试。正面图缺失的卡片无法录入，缺少背面图不影响录入。</div>}
     <div className="review-tools">
       <div className="review-filters">
         {(Object.keys(filters) as Filter[]).map(key => <button key={key} type="button" aria-pressed={filter === key}
@@ -284,7 +284,8 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked: blocke
                 onClick={() => setActiveId(row.item_id)}>
                 <span>
                   <span className="review-meta">#{row.display_id} <b data-tier={row.tier}>{filters[row.tier]}</b>
-                    {row.candidates.length > 0 && ` · ${row.candidates.length} 个候选`}
+                    {row.candidates.length > 0 ? ` · ${row.candidates.length} 个候选`
+                      : !!row.excluded?.length && ` · 已排除 ${row.excluded.length} 笔`}
                   </span>
                   <strong>{row.label}</strong>
                 </span>
@@ -324,25 +325,36 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked: blocke
   </>;
 }
 
-function ReviewDetails({row, selected, locked, skipped, onChoose, onSkip, conflict, failed, onFailure}: {
+function ReviewDetails({row, selected, locked, skipped, onChoose, onSkip, conflict, failed: queueFailures, onFailure: reportFailure}: {
   row: CostReviewRow; selected?: CostReviewCandidate; locked: boolean; skipped: boolean;
   failed: ReadonlySet<string>; onFailure: (url: string) => void;
   onChoose: (unit?: CostReviewCandidate) => void; onSkip: () => void; conflict: (unit: CostReviewCandidate) => string;
 }) {
   const [preview, setPreview] = useState("");
-  const unit = row.candidates.find(candidate => candidate.unit_id === preview) ?? selected ?? suggested(row) ?? row.candidates[0];
+  const [localFailures, setLocalFailures] = useState(new Set<string>());
+  const excluded = !row.candidates.length && !!row.excluded?.length;
+  const options = excluded ? row.excluded! : row.candidates;
+  const unit = options.find(candidate => candidate.unit_id === preview) ?? selected ?? suggested(row) ?? options[0];
+  // A failed read-only preview must not deselect an eligible card sharing the photo.
+  const failed = excluded ? localFailures : queueFailures;
+  const onFailure = excluded ? (url: string) => setLocalFailures(previous => new Set(previous).add(url)) : reportFailure;
   const chosen = unit && unit === selected;
-  const issue = unit && conflict(unit);
-  const {stock, order, missingOrder} = comparisonPhotos(row, unit);
+  const issue = unit && !excluded && conflict(unit);
+  const {stock, order, orderBack, missingOrder} = comparisonPhotos(row, unit);
   const back = stockPhotoSrc(row, "back");
-  const gallery = [
-    {src: assetUrl(row.image_front_url), alt: `#${row.display_id} 库存正面`},
-    {src: assetUrl(row.image_back_url), alt: `#${row.display_id} 库存背面`},
+  const stockGallery = [
+    {src: stock && !failed.has(stock) ? assetUrl(row.image_front_url) : null, alt: `#${row.display_id} 库存正面`},
+    {src: back && !failed.has(back) ? assetUrl(row.image_back_url) : null, alt: `#${row.display_id} 库存背面`},
   ];
-  function photo(label: string, url: string | null, alt: string, empty: string, original?: string | null) {
+  const orderGallery = [
+    {src: order && !failed.has(order) ? order : null, alt: "订单正面对照图"},
+    {src: orderBack && !failed.has(orderBack) ? orderBack : null, alt: "订单背面对照图"},
+  ];
+  function photo(label: string, url: string | null, gallery: typeof stockGallery, index: number, empty: string) {
     const problem = !url ? empty : failed.has(url) ? `${label}加载失败` : "";
+    const {src, alt} = gallery[index];
     return <figure>
-      {url && !problem ? <button className="review-photo" type="button" onClick={() => openImageViewer(original || url, alt, original ? gallery : undefined)}>
+      {url && !problem ? <button className="review-photo" type="button" aria-label={`查看${label}`} onClick={() => openImageViewer(src, alt, gallery)}>
         <img key={url} src={url} alt={alt} referrerPolicy="no-referrer" onError={() => onFailure(url)}/>
       </button> : <span className="review-placeholder">{problem}</span>}
       <figcaption>{label}</figcaption>
@@ -350,21 +362,37 @@ function ReviewDetails({row, selected, locked, skipped, onChoose, onSkip, confli
   }
   return <section className="review-details" aria-label="订单核对">
     <div className="review-inventory">
-      {photo("库存正面图", stock, gallery[0].alt, "缺少库存正面图", gallery[0].src)}
-      {photo("库存背面图", back, gallery[1].alt, "缺少库存背面图", gallery[1].src)}
-      {photo("订单卡图", order, "订单对照图", !unit ? "暂无同款候选" : missingOrder ? "缺少订单卡图" : "订单卡图未核实")}
       <div>
         <span>库存 #{row.display_id} · {filters[row.tier]}</span>
         <h3>{row.label}</h3>
-        <p>{unit?.review_reason || row.reason}</p>
+        {excluded && <strong className="review-exclusion">已排除 · 仅供对照，不能录入成本</strong>}
+        <p>{excluded && "排除原因 · "}{unit?.review_reason || row.reason}</p>
+        {unit?.photo_note && <p className="review-photo-note">{unit.photo_note}</p>}
+      </div>
+      <div className="review-pairs" key={unit?.unit_id}>
+        <div className="review-pair" role="group" aria-label="正面对照">
+          {photo("库存正面图", stock, stockGallery, 0, "缺少库存正面图")}
+          {photo("订单正面图", order, orderGallery, 0, !unit ? "暂无同款候选" : missingOrder ? "缺少订单正面图" : "订单正面图未核实")}
+        </div>
+        <div className="review-pair" role="group" aria-label="背面对照">
+          {photo("库存背面图", back, stockGallery, 1, "缺少库存背面图")}
+          {photo("订单背面图", orderBack, orderGallery, 1, !unit ? "无订单背面图"
+            : unit.comparison_back_status === "missing_order" ? "缺少订单背面图" : "订单背面图未核实")}
+        </div>
       </div>
     </div>
-    {unit && <select aria-label="候选订单" value={unit.unit_id} onChange={e => setPreview(e.target.value)}>
-      {row.candidates.map((c, i) => <option key={c.unit_id} value={c.unit_id}>
-        {i + 1}. {c === selected ? "已选" : c.unit_id === row.suggested_unit_id ? "建议" : filters[c.review_tier]}
+    {unit && <select aria-label={excluded ? "已排除订单" : "候选订单"} value={unit.unit_id} onChange={e => setPreview(e.target.value)}>
+      {options.map((c, i) => <option key={c.unit_id} value={c.unit_id}>
+        {i + 1}. {excluded ? "已排除" : c === selected ? "已选" : c.unit_id === row.suggested_unit_id ? "建议" : filters[c.review_tier]}
         {" · "}¥{c.total_cost} · {c.ordered_at} · {c.seller} · {c.title} · 订单 {c.order_id} · 商品 {c.item_id} / {c.unit_index + 1}
       </option>)}
     </select>}
+    {excluded ? <section className="cost-order-snapshot" aria-label="排除订单信息">
+      <strong>{unit.title}</strong>
+      <p>{unit.ordered_at} · {unit.seller} · {unit.status}</p>
+      <p>订单 {unit.order_id} · 商品 {unit.item_id} · 第 {unit.unit_index + 1} 件</p>
+      <OrderLink candidate={unit}/>
+    </section> : <>
     <div className="review-actions">
       {unit && !skipped && <button className="secondary-button" disabled={locked || !!issue}
         onClick={() => onChoose(chosen ? undefined : unit)}>
@@ -373,7 +401,8 @@ function ReviewDetails({row, selected, locked, skipped, onChoose, onSkip, confli
       <button className="ghost-button" disabled={locked} onClick={onSkip}>{skipped ? "恢复到列表" : "暂时跳过"}</button>
       {issue && <span role="alert">{issue}</span>}
     </div>
-    {unit ? <OrderEvidenceSnapshot candidate={order ? unit : {...unit, image_urls: []}} onImageFailure={onFailure}/>
+    {unit ? <OrderEvidenceSnapshot key={unit.unit_id} candidate={order || orderBack ? unit : {...unit, image_urls: []}} onImageFailure={onFailure}/>
       : <p>没有可用的卡淘订单，保留待复核。</p>}
+    </>}
   </section>;
 }

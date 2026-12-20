@@ -183,6 +183,18 @@ def test_wrong_artwork_vetoes_even_exact_match_and_missing_proof_cannot_confirm(
     for fields in [dict(artwork_supported=False), dict(artwork_supported=None)]:
         row = allocate({'a': card(1)}, {'a': [unit('1', **fields)]})['a']
         assert not row['suggested_unit_id'] and not any(c['can_confirm'] for c in row['candidates'])
+        if fields['artwork_supported'] is False:
+            rejected, = row['excluded']
+            assert '正面' in rejected['review_reason'] and not rejected['can_confirm']
+        else:
+            assert not row.get('excluded')
+
+
+def test_inferred_photo_roles_cannot_upgrade_a_title_to_an_automatic_purchase():
+    offer = unit("1", photo_inferred=True)
+    row = allocate({"a": card(1)}, {"a": [offer]})["a"]
+    assert row["tier"] == "review" and row["candidates"][0]["can_confirm"]
+    assert not row["suggested_unit_id"]
 
 
 def repeated(key, *, finish="三色折射", **fields):
