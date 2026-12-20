@@ -229,12 +229,16 @@ def build_purchase_cost_search_plan(
         if len(keywords) == max_keywords:
             break
 
+    searched_name = any(source in {"canonical_player", "player_alias", "roster_subject"}
+                        for source in sources)
+    fallback = (searched_name and card.get("image_front_url") and product
+                and _name_key(product) not in seen)
     return {
         "label": label,
         "keywords": keywords,
         "keyword_sources": sources,
         # Seller names can be wrong. This is discovery only, never identity proof.
-        "fallback_keywords": [product] if players and card.get("image_front_url") and product else [],
+        "fallback_keywords": [product] if fallback else [],
         "status": "ready" if keywords else "skipped",
         "reason": "" if keywords else "现有卡片信息不足以自动定位订单，已跳过",
     }

@@ -211,7 +211,22 @@ def evidence_hash(order: OrderCapture) -> str:
     ).hexdigest()
 
 
-BUNDLE = re.compile(r"打包|\blot\s*\d*|(?:[1-9]\d+|[2-9])\s*张|[两二三四五六七八九十百]\s*张|一图|组合|一套", re.I)
+BUNDLE = re.compile(r"打包|合售|\blot\s*\d*|(?:[1-9]\d+|[2-9])\s*张|[两二三四五六七八九十百]\s*张|一图|组合|一套", re.I)
+_ORDINAL = r"第\s*(?:[1-9][0-9]{0,2}|[一二三四五六七八九十]{1,3})\s*张"
+_LISTING_SUFFIX = re.compile(r"(?<!\S)" + _ORDINAL + r"\s*$")
+
+
+def is_bundle_title(title: str) -> bool:
+    """A single, separated trailing ordinal labels a listing, not its quantity."""
+    text = unicodedata.normalize("NFKC", title)
+    suffix = _LISTING_SUFFIX.search(text)
+    if suffix:
+        prefix = text[:suffix.start()]
+        # Multiple ordinals can describe a group, even if the first is 第一张.
+        if re.search(_ORDINAL, prefix):
+            return True
+        text = prefix
+    return bool(BUNDLE.search(text) or BUNDLE.search(normalize_text(text)))
 
 
 def _phrase_in_title(value: object, title: str) -> bool:
@@ -277,13 +292,19 @@ def prepare_purchase_recall(card: dict, knowledge: KnowledgeResolver):
     names = [identity.player_name, *player_roster_components(identity.player_name)]
     aliases = tuple(dict.fromkeys(a for name in names for a in purchase_player_aliases(name, knowledge)))
 
-    def recalled(line):
-        title = normalize_text(line["title"])
-        images = set(line.get("image_urls", []))
+    phrases = [re.escape(text) for alias in aliases if (text := normalize_text(alias))]
+    pattern = re.compile(r"(?<![a-z0-9])(?:" + "|".join(phrases) + r")(?![a-z0-9])") if phrases else None
+    source_ids = {item for url in re.findall(r"https://[^\s<>\"'()，。；）]+", card.get("notes") or "", re.I)
+                  if (item := _source_item_id(url))}
+    photos = {card.get(key) for key in ("image_front_url", "image_back_url")} - {None, ""}
+
+    def recalled(line, title=None):
+        if title is None:
+            title = normalize_text(line["title"])
         return (
-            any(_phrase_in_title(alias, title) for alias in aliases)
-            or _same_source_item(card, line)
-            or any(card.get(key) in images for key in ("image_front_url", "image_back_url"))
+            bool(pattern and pattern.search(title))
+            or bool(source_ids and _source_item_id(line.get("item_url") or "") in source_ids)
+            or not photos.isdisjoint(line.get("image_urls", []))
         )
 
     return recalled
@@ -319,16 +340,13 @@ def _specific_product_alias(alias: str, product: str | None) -> bool:
     )
 
 
-def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = None, *, visual_evidence: dict | None = None) -> dict:
-    knowledge = knowledge or KnowledgeResolver()
-    identity = prepared_purchase_identity(card, knowledge)
-    sketch = is_sketch_card(identity.insert)
+def purchase_identity_listing(title: str) -> str:
     # A trailing consignor/warehouse label is not a card subject or insert.
     # Keep the original title in the order snapshot; only identity parsing uses
     # this narrowly delimited seller suffix removal.
     identity_listing = re.sub(
         r"((?:卡品|品相|微瑕|瑕疵)如图)/大头/【[A-Za-z]】\s*$",
-        r"\1", line["title"],
+        r"\1", title,
     )
     # This delimited consignor reference is not a printed serial fraction.
     # Preserve fractions elsewhere and the original order title for audit.
@@ -336,6 +354,14 @@ def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = No
         r"(/(?:瑕疵见详图|瑕疵如图|微瑕见详图|卡品如图))/(?=[a-z0-9\u4e00-\u9fff]{0,49}[a-z\u4e00-\u9fff])[a-z0-9\u4e00-\u9fff]{1,50}/[a-z]?\d{1,5}[a-z]?\s*$",
         r"\1", identity_listing, flags=re.I,
     )
+    return identity_listing
+
+
+def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = None, *, visual_evidence: dict | None = None) -> dict:
+    knowledge = knowledge or KnowledgeResolver()
+    identity = prepared_purchase_identity(card, knowledge)
+    sketch = is_sketch_card(identity.insert)
+    identity_listing = purchase_identity_listing(line["title"])
     title = normalize_text(identity_listing)
     raw_title = unicodedata.normalize("NFKC", identity_listing).casefold()
     reasons, conflicts, missing = [], [], []
@@ -344,7 +370,7 @@ def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = No
         conflicts.append('逐图复核确认非同款')
     score = 0
     soft_differences = []
-    if BUNDLE.search(title):
+    if is_bundle_title(identity_listing):
         conflicts.append("多卡打包商品须人工拆分，不能当成单卡")
     aliases = purchase_player_aliases(identity.player_name, knowledge)
     subjects = player_roster_components(identity.player_name)
@@ -549,18 +575,16 @@ def score_match(card: dict, line: dict, knowledge: KnowledgeResolver | None = No
     if visual_parallel:
         parallel_aliases = tuple(dict.fromkeys((*parallel_aliases, *seller_aliases('parallel', identity.parallel))))
     if parallel:
-        if parallel_title_has_conflicting_specificity(variant_title, parallel, parallel_aliases):
+        specific_conflict = parallel_title_has_conflicting_specificity(
+            variant_title, parallel, parallel_aliases, product_name=identity.product_name)
+        parallel_match = not specific_conflict and parallel_matches_title(
+            variant_title, parallel, parallel_aliases, product_name=identity.product_name)
+        named_finish = bool(explicit_colors) or has_material_parallel_marker(variant_title, identity.product_name)
+        if specific_conflict:
             conflicts.append("平行工艺冲突")
-        elif is_explicit_base_listing(variant_title) and not (
-            parallel_matches_title(variant_title, parallel, parallel_aliases)
-            and (explicit_colors or has_material_parallel_marker(variant_title, identity.product_name))
-        ):
+        elif is_explicit_base_listing(variant_title) and not (parallel_match and named_finish):
             conflicts.append("平行与 Base 冲突")
-        elif parallel_matches_title(variant_title, parallel, parallel_aliases) and (
-            explicit_colors
-            or has_material_parallel_marker(variant_title, identity.product_name)
-            or any(_phrase_in_title(a, variant_title) for a in parallel_aliases)
-        ):
+        elif parallel_match and (named_finish or any(_phrase_in_title(a, variant_title) for a in parallel_aliases)):
             score += 5
             reasons.append("平行一致")
         else:

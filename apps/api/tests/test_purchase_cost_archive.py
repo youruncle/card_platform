@@ -1,4 +1,5 @@
 """Private archive behavior, independent of real credentials and accounts."""
+import hashlib
 import importlib.util
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -14,9 +15,9 @@ def archive(tmp_path, owner=None):
     return PurchaseArchive(tmp_path, owner or uuid4())
 
 
-def picture():
+def picture(color='white'):
     out = BytesIO()
-    Image.new('RGB', (32, 32), 'white').save(out, format='PNG')
+    Image.new('RGB', (32, 32), color).save(out, format='PNG')
     return out.getvalue()
 
 
@@ -121,3 +122,139 @@ def test_resumed_pages_keep_oldest_capture_time_and_cannot_renew_old_orders(monk
     assert finished['captured_at'] == first['captured_at']
     assert a.orders('a'*64) is None
     assert a.orders('a'*64, require_fresh=False) == []
+
+
+@pytest.fixture
+def gallery_repair(monkeypatch, tmp_path):
+    import httpx
+    from card_platform.config import Settings
+    from card_platform.purchase_cost_archive import fingerprint
+    from card_platform.purchase_cost_catalog import CONTRACT
+    from card_platform.purchase_cost_images import PurchaseImageObserver
+
+    settings = Settings(upload_dir=str(tmp_path/'uploads'), vision_api_key='',
+                        purchase_cost_archive_dir=str(tmp_path/'history'))
+    observer = PurchaseImageObserver(settings)
+    a = observer.archive = archive(tmp_path/'history')
+    urls = [f'https://images.cardhobby.com/{name}.png' for name in ('a', 'b', 'c')]
+    gallery = dict(image_urls=urls, source_url=line()['item_url'])
+    images = [picture(color) for color in ('orange', 'blue', 'gray')]
+    a.save_gallery(line(), gallery, images)
+    blobs = [a.path('blobs', hashlib.sha256(image).hexdigest()) for image in images]
+    product = dict(
+        binding=dict(contract=CONTRACT, item_id=line()['item_id'], item_url=line()['item_url'],
+                     image_hashes=[p.name for p in blobs]),
+        observations=dict(single_card=True, fields=[
+            dict(kind='card_number', value='24', text='24', origin='printed', photo=2)],
+            photos=[dict(index=i, role=r) for i, r in enumerate(('advertisement', 'front', 'back'))]),
+        raw_response='private transcript', cost_authorized=False,
+    )
+    a.write('runs', fingerprint(['product-index', a.line_key(line())]), product)
+    requests = []
+    responses = dict(zip(urls, images, strict=True))
+
+    def handle(request):
+        url = str(request.url)
+        requests.append(url)
+        assert url in responses, 'an existing binding must not trigger a new listing lookup'
+        return httpx.Response(200, content=responses[url])
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: client(
+        transport=httpx.MockTransport(handle), **kwargs))
+    return observer, gallery, images, blobs, requests, responses
+
+
+@pytest.mark.asyncio
+async def test_missing_original_reuses_gallery_timestamp_order_and_product_roles(gallery_repair):
+    from card_platform.purchase_cost_archive import fingerprint
+    from card_platform.purchase_cost_catalog import prepare_product_index
+
+    observer, gallery, images, blobs, requests, _ = gallery_repair
+    a = observer.archive
+    gallery_file = a.path('galleries', a.line_key(line()))
+    before = gallery_file.read_bytes()
+    product = a.product(line())
+    blobs[1].unlink()
+    assert a.product(line()) is None
+    metadata = a.review_product(line(), gallery)
+    assert metadata['observations']['photos'] == product['observations']['photos']
+    assert 'raw_response' not in metadata and metadata['cost_authorized'] is False
+    assert metadata['observations']['fields'][0]['photo'] == 2
+    assert a.review_product(line(), {**gallery, 'image_urls': gallery['image_urls'][::-1]}) is None
+    group, photos = await observer.gallery_bytes(line())
+    assert (group, photos) == (gallery, images)
+    assert await prepare_product_index(a, observer, line(), group, photos) == product
+    assert await observer.gallery_bytes(line()) == (gallery, images)
+    assert requests == [gallery['image_urls'][1]]
+    assert gallery_file.read_bytes() == before
+    assert blobs[1].stat().st_mode & 0o077 == 0
+    a.write('runs', fingerprint(['product-index', a.line_key(line())]),
+            dict(product, requires_paid_receipt=True))
+    assert a.review_product(line(), gallery) is None
+    assert a.product(line())['requires_paid_receipt']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('invalid', ['expired', 'cdn', 'source', 'hash'])
+async def test_repair_and_display_require_a_fresh_unaltered_binding(gallery_repair, invalid):
+    import json
+
+    observer, _, _, blobs, _, _ = gallery_repair
+    a = observer.archive
+    blobs[2].unlink()
+    path = a.path('galleries', a.line_key(line()))
+    body = json.loads(path.read_text())
+    if invalid == 'expired':
+        body['saved_at'] = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    elif invalid == 'cdn':
+        body['value']['gallery']['image_urls'][2] = 'https://images.cardhobby.com.invalid/b.png'
+    elif invalid == 'source':
+        body['value']['gallery']['source_url'] = 'https://cardhobby.com.cn/market/item/999'
+    else:
+        body['value']['image_hashes'][2] = '../outside'
+    path.write_text(json.dumps(body))
+    assert a.review_product(line(), body['value']['gallery']) is None
+    assert await a.restore_gallery(line(), lambda _: pytest.fail('invalid binding')) is None
+    assert not blobs[2].exists()
+
+
+@pytest.mark.asyncio
+async def test_wrong_second_original_does_not_publish_partial_repair(gallery_repair):
+    observer, gallery, _, blobs, requests, responses = gallery_repair
+    a = observer.archive
+    before = a.review_gallery(line())
+    blobs[1].unlink()
+    blobs[2].unlink()
+    responses[gallery['image_urls'][2]] = picture('red')
+    with pytest.raises(ValueError, match='hash'):
+        await observer.gallery_bytes(line())
+    assert requests == gallery['image_urls'][1:]
+    assert not blobs[1].exists() and not blobs[2].exists()
+    assert a.review_gallery(line()) == before
+
+
+@pytest.mark.asyncio
+async def test_repair_respects_budget_and_concurrent_gallery_replacement(gallery_repair, monkeypatch):
+    from card_platform import purchase_cost_images as module
+
+    observer, gallery, _, blobs, requests, _ = gallery_repair
+    blobs[1].unlink()
+    observer.remaining = 0
+    with pytest.raises(module.ObservationPending):
+        await observer.gallery_bytes(line())
+    assert not requests
+    replacement = [picture('green')] * 3
+    original = module.read_bounded
+
+    async def replace_while_fetching(client, url, **kwargs):
+        data = await original(client, url, **kwargs)
+        observer.archive.save_gallery(line(), gallery, replacement)
+        return data
+
+    monkeypatch.setattr(module, 'read_bounded', replace_while_fetching)
+    observer.remaining = 1
+    with pytest.raises(ValueError, match='gallery'):
+        await observer.gallery_bytes(line())
+    assert observer.archive.gallery(line()) == (gallery, replacement)
+    assert not blobs[1].exists()

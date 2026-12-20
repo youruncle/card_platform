@@ -165,6 +165,25 @@ def test_plan_is_deterministic_bounded_and_does_not_modify_card():
     assert card == original
 
 
+@pytest.mark.parametrize(
+    "updates,expected",
+    [
+        ({}, ["Topps Now"]),
+        ({"image_front_url": None}, []),
+        ({"product_name": "Panini"}, []),
+        ({"player_name": "TOPPS NOW"}, []),
+        ({"notes": "商品编号：123456"}, []),
+    ],
+)
+def test_empty_name_fallback_requires_a_distinct_product_and_an_actual_name_query(
+    updates, expected
+):
+    card = {"player_name": "Example Hero", "product_name": "Topps Now",
+            "image_front_url": "/uploads/front.jpg", **updates}
+    plan = build_purchase_cost_search_plan(card, max_keywords=1)
+    assert plan["fallback_keywords"] == expected
+
+
 @pytest.mark.parametrize("limit", [0, -1, 7])
 def test_invalid_query_budget_is_rejected(limit):
     with pytest.raises(ValueError):

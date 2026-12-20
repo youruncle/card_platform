@@ -169,12 +169,48 @@ class PurchaseArchive:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def review_gallery(self, line):
+        """Keep original indices even when one of the cached files disappeared."""
+        try:
+            return self._gallery_metadata(line, self.FRESH_SECONDS)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    async def restore_gallery(self, line, download):
+        """Repair only missing originals. Never replace or renew the gallery binding."""
+        from card_platform.purchase_cost_images import validate_photo
+
+        source = self.review_gallery(line)
+        if source is None:
+            return None
+        gallery, hashes = source
+        images, repairs = {}, {}
+        for key, url in zip(hashes, gallery['image_urls'], strict=True):
+            if key in images:
+                continue
+            try:
+                images[key], = self._gallery_images([key], verify_images=True)
+            except (FileNotFoundError, ValueError):
+                data = await download(url)
+                if hashlib.sha256(data).hexdigest() != key:
+                    raise ValueError('invalid purchase image hash')
+                validate_photo(data)
+                images[key] = repairs[key] = data
+        # A failed request, changed listing or expired gallery cannot publish a partial repair.
+        if self.review_gallery(line) != source:
+            raise ValueError('purchase gallery changed during repair')
+        for key, data in repairs.items():
+            self._atomic(self.path('blobs', key), data)
+        return gallery, [images[key] for key in hashes]
+
     def _gallery_metadata(self, line, max_age):
         row = self.read('galleries', self.line_key(line), max_age=max_age)
         if not isinstance(row, dict):
             raise ValueError('missing purchase gallery')
         gallery, hashes = row['gallery'], row['image_hashes']
-        if not isinstance(hashes, list):
+        if not isinstance(hashes, list) or not all(
+            isinstance(key, str) and re.fullmatch('[a-f0-9]{64}', key) for key in hashes
+        ):
             raise ValueError('invalid purchase image hashes')
         validate_gallery_binding(line, gallery, len(hashes))
         return gallery, hashes
@@ -199,11 +235,22 @@ class PurchaseArchive:
         return self._product(line, max_age=self.FRESH_SECONDS, verify_images=verify_images,
                              expected_gallery=expected_gallery)
 
+    def review_product(self, line, gallery):
+        """For review only. Verify the specific original before using any observations."""
+        if not isinstance(gallery, dict):
+            return None
+        return self._product(line, max_age=self.FRESH_SECONDS, verify_images=False,
+                             expected_gallery=gallery, metadata_only=True)
+
+    def has_product_index(self, line):
+        path = self.path('runs', fingerprint(['product-index', self.line_key(line)]))
+        return path.exists() or path.is_symlink()
+
     def product_for_refresh(self, line):
         """Return historical evidence only for deciding whether to refresh its listing."""
         return self._product(line, max_age=None, verify_images=True, expected_gallery=None)
 
-    def _product(self, line, *, max_age, verify_images, expected_gallery):
+    def _product(self, line, *, max_age, verify_images, expected_gallery, metadata_only=False):
         from card_platform.purchase_cost_catalog import CONTRACT, validate_product
 
         try:
@@ -218,6 +265,11 @@ class PurchaseArchive:
                     or binding['image_hashes'] != hashes):
                 return None
             observations = validate_product(row['observations'], len(hashes))
+            if metadata_only:
+                if row.get('requires_paid_receipt'):
+                    return None
+                return dict(binding=binding, cost_authorized=False,
+                            observations=observations.model_dump(mode='json'))
             self._gallery_images(hashes, verify_images=verify_images)
             return {**row, 'observations':observations.model_dump(mode='json')}
         except (OSError, ValueError, KeyError, TypeError):

@@ -36,6 +36,74 @@ test('manual cost without an order displays an explicit empty snapshot state',as
  render(React.createElement(PurchaseCostEvidenceModal,{itemId:'card1',onClose(){}}));
  await screen.findByText(/暂无卡淘订单快照/);
 });
+test('corroborated cost shows the same receipt, supporting and missing evidence before and after reopening',async()=>{
+ const evidence={...candidate,match_method:'inferred',match_basis:'corroborated',reasons:['完整限编一致','正反面版式一致'],missing:['平行名称'],inference_warnings:['标题缺少颜色'],visual_inference:{verdict:'uncertain',reasons:['geometry_same_template:weak']}};
+ const view=render(React.createElement(OrderEvidenceSnapshot,{candidate:evidence}));
+ function checkReceipt(){
+  assert.ok(screen.getByText(/综合匹配.*95%/));
+  assert.ok(screen.getByText(/完整限编一致.*正反面版式一致/));
+  assert.ok(screen.getByText(/仅凭图片.*无法确定/));
+  assert.doesNotMatch(document.body.textContent,/geometry_same_template/);
+  assert.match(screen.getByRole('note').textContent,/标题缺少颜色/);
+  assert.match(screen.getByRole('note').textContent,/平行名称/);
+  assert.ok(screen.getByText(/订单 900001.*商品 900002/));
+  assert.ok(screen.getByText(/2025-09-01.*Fixture Shop/));
+  assert.equal(screen.getByRole('link',{name:'查看来源订单'}).getAttribute('href'),candidate.source_url);
+ }
+ checkReceipt();
+ view.unmount();
+ global.fetch=async()=>response({evidence,card_price:'10.00',shipping:'0.04',confirmation:'automatic',manual_override:true,source_changed:true,current_currency:'CNY',current_price:'12.00',current_shipping:'0.04'});
+ render(React.createElement(PurchaseCostEvidenceModal,{itemId:'card1',onClose(){}}));
+ await screen.findByText('Fixture Test Card');
+ checkReceipt();
+ assert.ok(screen.getByText(/原始卡价 ¥10.00.*原始总成本 ¥10.04/));
+ assert.ok(screen.getByText(/已人工调整.*CNY 12.00/));
+ assert.match(screen.getByRole('alert').textContent,/来源订单已变化/);
+});
+test('a failed image keeps the archived amount and the other valid images, and resets for a different receipt',()=>{
+ const first='https://images.cardhobby.com/front.jpg';
+ const evidence={...candidate,image_urls:[first,'https://images.cardhobby.com/back.jpg']};
+ const view=render(React.createElement(OrderEvidenceSnapshot,{candidate:evidence}));
+ fireEvent.error(screen.getAllByAltText('订单商品快照')[0]);
+ assert.ok(screen.getByText(/图片加载失败/));
+ assert.equal(screen.getByAltText('订单商品快照').getAttribute('src'),evidence.image_urls[1]);
+ assert.ok(screen.getByText(/总成本 ¥10.04/));
+ view.rerender(React.createElement(OrderEvidenceSnapshot,{candidate:{...candidate,unit_id:'u2',image_urls:[first]}}));
+ assert.equal(screen.getByAltText('订单商品快照').getAttribute('src'),first);
+ assert.equal(screen.queryByText(/图片加载失败/),null);
+});
+test('snapshot distinguishes one card from its whole paid order, with a local capture time and zero shipping',()=>{
+ const evidence={...candidate,match_method:'inferred',match_basis:'corroborated',shipping:'0.00',total_cost:'10.00',order_paid_total:'88.25',order_shipping:'0.00',snapshot_at:'2026-05-01T16:05:00Z'};
+ const view=render(React.createElement(OrderEvidenceSnapshot,{candidate:evidence}));
+ assert.ok(screen.getByText(/本卡.*卡价 ¥10.00.*分摊运费 ¥0.00.*总成本 ¥10.00/));
+ assert.ok(screen.getByText(/整单实付 ¥88.25.*整单运费 ¥0.00/));
+ assert.ok(screen.getByText(/快照时间.*2026.*5.*2.*00:05.*北京时间/));
+ view.rerender(React.createElement(OrderEvidenceSnapshot,{candidate}));
+ assert.doesNotMatch(document.body.textContent,/整单实付|快照时间|Invalid Date/);
+});
+test('snapshot refuses unrelated order links and non-CardHobby media without hiding the receipt',()=>{
+ const evidence={...candidate,source_url:'https://cardhobby.com.cn/Order/detail/900999',item_url:'https://cardhobby.com.cn.example.org/market/item/900002',image_urls:['https://images.cardhobby.com@example.org/test.jpg','https://images.cardhobby.com/a.jpg?token=untrusted','http://images.cardhobby.com/test.jpg']};
+ const view=render(React.createElement(OrderEvidenceSnapshot,{candidate:evidence}));
+ assert.equal(document.querySelectorAll('img,a').length,0);
+ assert.ok(screen.getByText(/订单 900001.*商品 900002/));
+ assert.ok(screen.getByText(/没有.*图片/));
+ const source_url='https://www.cardhobby.com.cn/Order/MyOrders?page=2';
+ view.rerender(React.createElement(OrderEvidenceSnapshot,{candidate:{...candidate,source_url}}));
+ assert.equal(screen.getByRole('link',{name:'查看来源订单'}).getAttribute('href'),source_url);
+});
+test('opening another card does not render a previous receipt even during the layout phase',async()=>{
+ global.fetch=async(url)=>response(String(url).endsWith('card1/audit')?{evidence:candidate,card_price:'10.00',shipping:'0.04',confirmation:'automatic'}:null);
+ const seen=[];
+ function Card({id}){
+  React.useLayoutEffect(()=>{seen.push(document.body.textContent);},[id]);
+  return React.createElement(PurchaseCostAudit,{itemId:id,defaultOpen:true});
+ }
+ const view=render(React.createElement(Card,{id:'card1'}));
+ await screen.findByText('Fixture Test Card');
+ view.rerender(React.createElement(Card,{id:'card2'}));
+ await screen.findByText(/暂无卡淘订单快照/);
+ assert.doesNotMatch(seen.at(-1),/Fixture Test Card/);
+});
 function bridge(search = () => ({orders:[],complete:true}),ping = () => ({version:'0.3.0'})) {
  const calls=[];
  window.postMessage=(message)=>{
@@ -75,6 +143,8 @@ test('multiple purchases of the same card require only order selection and bind 
  assert.equal(confirm.disabled,true);assert.equal(screen.getAllByRole('radio').length,2);
  fireEvent.click(screen.getAllByRole('radio')[0]);fireEvent.click(confirm);
  await screen.findByText('购入成本已录入。');
+ fireEvent.click(screen.getByText(/查看订单快照/));
+ assert.ok(screen.getByText(/订单 900001.*商品 900002/));
  assert.deepEqual(JSON.parse(calls.at(-1)[1].body),{unit_id:'u1',evidence_hash:'a'.repeat(64),refresh:true});
 });
 const duplicateResult={status:'needs_confirmation',candidates:[candidate,{...candidate,unit_id:'u2',order_id:'900003',seller:'Second Fixture Shop'}],rejected:[],reason:'发现相同卡片的多笔购买记录，请选择对应订单'};

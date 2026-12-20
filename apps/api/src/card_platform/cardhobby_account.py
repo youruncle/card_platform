@@ -195,7 +195,7 @@ class CardHobbySession:
             raise ValueError('历史订单分页重复，未标记同步完成')
         return dict(orders=captures, next_cursor=following, complete=following is None)
 
-    async def read_orders(self, keywords, max_pages=10, max_orders=100):
+    async def read_orders(self, keywords, max_pages=10, max_orders=100, *, report_budget=False):
         orders, seen = {}, set()
         pages = 0
         for keyword in dict.fromkeys(keywords):
@@ -243,6 +243,10 @@ class CardHobbySession:
                 if url and parse_qs(urlsplit(url).query).get('searchTxt') != [keyword]:
                     raise ValueError('卡淘分页丢失查询词，未继续读取')
                 await asyncio.sleep(0.15)
+        # Only a completed live read can establish an empty keyword scope.
+        # The archive shortcut also returns an empty list, without this budget.
+        if report_budget and not orders:
+            return {"orders": [], "complete": True, "remaining_pages": max_pages - pages}
         return {'orders': list(orders.values()), 'complete': True}
 
 
@@ -380,14 +384,15 @@ class CardHobbyAccountService:
             raise AccountError('VERIFICATION_REQUIRED', '卡淘要求验证，请先完成滑块并获取短信验证码；验证成功后才保存账号')
         await self.save_session(conn, owner, client, credentials)
 
-    async def search(self, conn, owner, keywords, *, prefer_live=False):
+    async def search(self, conn, owner, keywords, *, prefer_live=False, max_pages=10):
         archived = None if prefer_live else await self.archive_orders(conn, owner)
         if archived is not None:
             # Existing clients submit this empty capture back to resolve_search.
             # The server loads the owner's complete corpus, so private history
             # need not be shipped to the browser or capped by its 100-order DTO.
             return dict(orders=[], complete=True)
-        return await self._read(conn, owner, lambda session: session.read_orders(keywords))
+        return await self._read(conn, owner, lambda session: session.read_orders(
+            keywords, max_pages=max_pages, report_budget=prefer_live))
 
     async def archive_orders(self, conn, owner, *, require_fresh=True):
         from card_platform.config import get_settings

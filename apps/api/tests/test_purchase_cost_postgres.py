@@ -712,7 +712,9 @@ def test_soft_mismatch_visual_inference_and_duplicate_snapshot(client,monkeypatc
 
 
 @pytest.mark.parametrize("case", ["paid", "display_only", "incomplete", "source_conflict",
-                                  "stale_capture", "cached_display_only", "competing", "resume", "transient"])
+                                  "stale_capture", "cached_display_only", "competing", "resume", "transient",
+                                  "catalog_product", "catalog_insert", "catalog_unreadable",
+                                  "catalog_no_photo", "catalog_multiple", "catalog_year_lost"])
 def test_purchase_lookup_prepares_only_one_eligible_product(client, monkeypatch, case):
     import json
     from datetime import datetime, timedelta, timezone
@@ -726,10 +728,11 @@ def test_purchase_lookup_prepares_only_one_eligible_product(client, monkeypatch,
 
     owner = register(client)
     player = "Product Evidence Fixture"
+    variant = {"insert_name": "Bounce House", "parallel_name": "Black"} if case.startswith("catalog_") else {}
     created = client.post("/v1/portfolio/items", json={
         "owner_id": owner,
         "card": dict(player_name=player, brand_name="Topps", product_name="Chrome Black",
-                     season_start=2025, card_number="FX-17"),
+                     season_start=2025, card_number="FX-17", **variant),
         "serial_number": 7, "serial_total": 50,
         "notes": "采购来源: https://cardhobby.com.cn/market/item/999999" if case == "source_conflict" else None,
     })
@@ -765,13 +768,16 @@ def test_purchase_lookup_prepares_only_one_eligible_product(client, monkeypatch,
         return photo
 
     async def transcribe(archive, observer, line, album, images):
+        fields = [("player", player), ("brand", "Topps"), ("product", "Chrome Black"), ("card_number", "FX-17")]
+        if variant:
+            fields.extend([("insert", "Bounce House"), ("serial", "7/50")])
         return dict(
             binding=dict(contract=purchase_cost_catalog.CONTRACT, item_id=line["item_id"],
                          item_url=line["item_url"], image_hashes=[sha256(p).hexdigest() for p in images]),
             observations=dict(single_card=True, photos=[dict(index=0, role="front"), dict(index=1, role="back")],
-                              fields=[dict(kind=kind, value=value, text=value, photo=1, origin="printed")
-                                      for kind, value in (("player", player), ("brand", "Topps"),
-                                                          ("product", "Chrome Black"), ("card_number", "FX-17"))]),
+                              fields=[] if case in {"catalog_unreadable", "catalog_year_lost"} else [
+                                  {"kind": kind, "value": value, "text": value, "photo": 1, "origin": "printed"}
+                                  for kind, value in fields]),
             cost_authorized=False,
         )
 
@@ -785,13 +791,25 @@ def test_purchase_lookup_prepares_only_one_eligible_product(client, monkeypatch,
     monkeypatch.setattr(PurchaseCostService, "observe_purchase_field", review)
     captures = []
     title = f"{player} Topps 黑色 7/50编"
+    if variant:
+        description = "Chrome Black Roses" if case == "catalog_insert" else "Chrome Bounce House"
+        title = f"2025 Topps {description} {player} 7/50编"
     for offset in range(2 if case in ("competing", "resume") else 1):
-        capture = order(str(910002 + offset), str(910001 + offset), title=title)
+        capture = order(str(910002 + offset), str(910001 + offset), title=title,
+                        quantity=2 if case == "catalog_multiple" else 1)
         capture["lines"][0]["image_urls"] = [f"https://images.cardhobby.com/fixture-{offset}-{side}.png"
                                               for side in ("front", "back")]
         if case not in ("display_only", "cached_display_only"):
             capture["paid_total"] = capture["displayed_total"]
         captures.append(capture)
+    if case == "catalog_no_photo":
+        captures[0]["lines"][0]["image_urls"] = []
+    if case in {"catalog_unreadable", "catalog_no_photo", "catalog_multiple", "catalog_year_lost"}:
+        # A second listing passes text matching alone. The other copy must
+        # remain in scope on both discovery and replay of its empty index.
+        exact = order("910003", "910004", title=f"2025 Topps Chrome Black Bounce House {player} 7/50编")
+        exact["paid_total"] = exact["displayed_total"]
+        captures.append(exact)
     if case == "stale_capture":
         latest = {**capture, "fetched_at": "2025-09-03T00:00:00Z",
                   "lines": [{**capture["lines"][0], "title": "Different Fixture Product"}]}
@@ -840,10 +858,36 @@ def test_purchase_lookup_prepares_only_one_eligible_product(client, monkeypatch,
         assert calls == ["910002", "910003"]
         assert len(reviewed) == 1 and not reviewed[0]["automatic"]
         assert client.get(f"/v1/portfolio/items/{item_id}/detail").json()["transactions"] == []
-    elif case in ("paid", "competing"):
+    elif case in {"catalog_unreadable", "catalog_no_photo", "catalog_multiple", "catalog_year_lost"}:
+        line = captures[0]["lines"][0]
+        can_read = case in {"catalog_unreadable", "catalog_year_lost"}
+        if can_read:
+            product = PurchaseArchive.configured(get_settings(), owner).product(line)
+            assert product and product["observations"]["fields"] == []
+
+        def assert_blocked(result):
+            assert result["status"] == "unmatched" and calls == (["910002"] if can_read else []) and not reviewed
+            assert "candidate_identity_incomplete" in {issue["code"] for issue in result["verification_issues"]}
+            (candidate,) = preview(client, item_id)["candidates"]
+            assert candidate["item_id"] == "910003" and not candidate["automatic"]
+            assert "购买候选尚未完整核验" in candidate["missing"]
+            assert client.get(f"/v1/portfolio/items/{item_id}/detail").json()["transactions"] == []
+
+        assert_blocked(result)
+        if case == "catalog_year_lost":
+            line["title"] = title.removeprefix("2025 ")
+            captures[0]["fetched_at"] = "2025-09-03T00:00:00Z"
+        again = client.post(f"/v1/purchase-cost/items/{item_id}/search-result", json={
+            "orders": captures, "complete": True, "refresh": True,
+        })
+        assert again.status_code == 200, again.text
+        assert_blocked(again.json())
+    elif case in ("paid", "competing", "catalog_product", "catalog_insert"):
         assert calls == ["910002"]
         assert len(reviewed) == 1 and not reviewed[0]["automatic"]
         assert reviewed[0]["review_evidence"]["source"] == "independent_product_images"
+        if variant:
+            assert reviewed[0]["conflicts"] == ["Insert 冲突" if case == "catalog_insert" else "产品或子系列冲突"]
         if case == "competing":
             assert "multi_photo_pending" in {issue["code"] for issue in result["verification_issues"]}
     else:

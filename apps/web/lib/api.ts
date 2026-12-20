@@ -97,7 +97,7 @@ export function externalSourceUrl(sourceUrl: string): string {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, public code?: string) { super(message); }
+  constructor(message: string, public code?: string, public status?: number) { super(message); }
 }
 
 export type CardHobbyAccountStatus = {saved: boolean; state: "unbound" | "connected" | "login_required" | "verification_required"};
@@ -128,7 +128,7 @@ async function request<T>(path: string, init?: RequestInit, baseUrl = API_URL): 
       throw new Error("API 服务不可用，请确认后端 8000 端口已启动");
     }
     const detail = body.detail;
-    throw new ApiError(typeof detail === "string" ? detail : detail?.message ?? `请求失败 (${response.status})`, detail?.code);
+    throw new ApiError(typeof detail === "string" ? detail : detail?.message ?? `请求失败 (${response.status})`, detail?.code, response.status);
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
@@ -1148,9 +1148,40 @@ export type CostCandidate = {
   shipping_method?: "prepaid" | "sf_collect"; shipping_basis?: "order" | "owner_default";
   total_cost: string; currency: string; confidence: string; reasons: string[];
   missing: string[]; automatic: boolean;
-  item_url?: string; match_method?: "exact" | "inferred" | "image_title_correction" | "bundle_equal_split"; inference_warnings?: string[];
+  item_url?: string; match_method?: "exact" | "inferred" | "image_title_correction" | "bundle_equal_split" | "multi_image_serial"; inference_warnings?: string[];
+  match_basis?: "corroborated";
+  snapshot_at?: string; order_paid_total?: string | null; order_shipping?: string | null;
   visual_inference?: {verdict: string; confidence: string; reasons: string[]};
+  review_tier?: "high" | "review"; review_reason?: string; competitors?: number;
+  allocation_method?: "interchangeable" | "unique" | "global" | "manual";
+  inventory_label?: string; suggested_unit_id?: string | null;
+  comparison_image_url?: string | null;
+  comparison_status?: "ready" | "missing_stock" | "missing_order" | "missing_both" | "unverified";
+  comparison_back_image_url?: string | null;
+  comparison_back_status?: "ready" | "missing_order" | "unverified";
+  photo_note?: string | null;
 };
+export type CostReviewCandidate = CostCandidate & Required<Pick<CostCandidate,
+  "comparison_image_url" | "comparison_status" | "comparison_back_image_url" | "comparison_back_status"
+>> & {
+  review_tier: "high" | "review"; review_reason: string; competitors: number; can_confirm: boolean;
+};
+export type CostReviewRow = {
+  item_id: string; display_id: number; label: string;
+  image_front_url: string | null; image_back_url: string | null;
+  tier: "high" | "review" | "unmatched"; reason: string; suggested_unit_id: string | null;
+  candidates: CostReviewCandidate[];
+  excluded?: CostReviewCandidate[];
+};
+export type CostReview = {
+  revision: string; rows: CostReviewRow[]; automatic_available: boolean; notice: string;
+};
+export const getCostReview = (signal: AbortSignal): Promise<CostReview> =>
+  request("/v1/purchase-cost/review", {signal, cache: "no-store"});
+export const confirmCostReview = (
+  revision: string, selections: {item_id: string; unit_id: string; evidence_hash: string}[],
+): Promise<{recorded: number; automatic: number}> =>
+  request("/v1/purchase-cost/review/confirm", {method: "POST", body: JSON.stringify({revision, selections})});
 export type CostPreview = { candidates: CostCandidate[]; rejected: {item_id: string; reasons: string[]}[]; reason: string };
 export type CostJob = { source_mode?: "synced" | "browser_search"; item_ids?: string[]; id: string; status: string; target: number; scan_limit: number; scanned: number; succeeded: number; error?: string; results: {item_id: string; status: string; reason?: string}[] };
 export type CostAudit = { card_price: string; shipping: string; confirmation: string; source_changed: boolean; manual_override: boolean; evidence: CostCandidate; current_price: string; current_shipping: string; current_currency: string };
