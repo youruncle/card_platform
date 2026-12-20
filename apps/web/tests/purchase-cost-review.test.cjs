@@ -7,7 +7,7 @@ global.document = dom.window.document;
 Object.defineProperty(global, "navigator", {value: dom.window.navigator, configurable: true});
 global.HTMLElement = dom.window.HTMLElement;
 const React = global.React = require("react");
-const {render, screen, fireEvent, cleanup} = require("@testing-library/react");
+const {render, screen, fireEvent, cleanup, waitFor} = require("@testing-library/react");
 const {OrderEvidenceSnapshot} = require("../components/purchase-cost-panel.tsx");
 afterEach(cleanup);
 
@@ -20,7 +20,8 @@ function unit(id, overrides = {}) {
     card_price: "10.00", shipping: "0.04", total_cost: "10.04", currency: "CNY",
     confidence: "0.95", reasons: ["年份一致"], missing: [], automatic: true,
     review_tier: "high", review_reason: "球员和版本一致", competitors: 0,
-    can_confirm: true, allocation_method: "unique", ...overrides,
+    can_confirm: true, allocation_method: "unique", comparison_status: "ready",
+    comparison_image_url: "https://images.cardhobby.com/card.jpg", ...overrides,
   };
 }
 
@@ -33,10 +34,14 @@ function row(id, overrides = {}) {
   };
 }
 
-async function openQueue(rows, {available = true, status = 200, refreshed = []} = {}) {
+async function openQueue(rows, {available = true, status = 200, refreshed = [], broken = []} = {}) {
   const {PurchaseCostReview} = require("../components/purchase-cost-review.tsx");
   const posts = [];
   const recorded = [];
+  window.Image = class {
+    removeAttribute() {}
+    set src(url) { if (url) queueMicrotask(() => broken.includes(url) ? this.onerror?.() : this.onload?.()); }
+  };
   global.fetch = async (url, options) => {
     if (url.endsWith("/v1/client-capabilities")) return Response.json({image_variants: false});
     if (options?.method === "POST") {
@@ -57,6 +62,10 @@ async function openQueue(rows, {available = true, status = 200, refreshed = []} 
 }
 const button = name => screen.getByRole("button", {name});
 const click = name => fireEvent.click(button(name));
+async function selectBatch() {
+  click(/批选高置信/);
+  await waitFor(() => assert.ok(button(/批选高置信/)));
+}
 
 test("order snapshots retain interchangeability and competition after reopening", () => {
   render(React.createElement(OrderEvidenceSnapshot, {candidate: unit(1, {
@@ -79,7 +88,7 @@ test("manual alternative adds exactly its evidence to the high-tier batch and re
   assert.ok(screen.getByAltText("#1 库存背面"));
   assert.equal(screen.getByAltText("订单对照图").getAttribute("src"), "https://images.cardhobby.com/card.jpg");
   assert.ok(screen.getByAltText("订单商品快照"));
-  click(/批选高置信/);
+  await selectBatch();
   assert.equal(posts.length, 0);
   click("查看 #2 球员 2");
   assert.match(document.body.textContent, /已被 #1 选中/);
@@ -87,8 +96,10 @@ test("manual alternative adds exactly its evidence to the high-tier batch and re
   fireEvent.change(screen.getByLabelText("候选订单"), {target: {value: "unit-9"}});
   assert.match(document.body.textContent, /2025 Hoops 蓝折 9/);
   click("选用此订单");
+  await screen.findByRole("button", {name: "确认录入 2 张"});
   click(/^无候选/);
   assert.ok(screen.getByText("缺少订单证据"));
+  assert.ok(screen.getByText("暂无同款候选"));
   assert.match(document.body.textContent, /另有 2 张已选卡不在当前筛选中/);
   assert.match(document.body.textContent, /合计 ¥22.10/);
   click("确认录入 2 张");
@@ -109,10 +120,10 @@ test("bulk selection honors search, skips, blocked units and competing rows, inc
   const {posts} = await openQueue(rows);
   click("暂时跳过");
   fireEvent.change(screen.getByRole("searchbox"), {target: {value: "900005"}});
-  click(/批选高置信/);
+  await selectBatch();
   assert.ok(button("确认录入 1 张"));
   fireEvent.change(screen.getByRole("searchbox"), {target: {value: ""}});
-  click(/批选高置信/);
+  await selectBatch();
   click("下一页");
   assert.ok(screen.getAllByRole("checkbox", {checked: true}).length > 0);
   assert.match(document.body.textContent, /合计 ¥502.00/);
@@ -129,7 +140,7 @@ test("bulk selection honors search, skips, blocked units and competing rows, inc
 
 test("stale revision cannot be resubmitted and refresh drops stale decisions", async () => {
   const {posts, recorded} = await openQueue([row(1)], {status: 409, refreshed: [row(2)]});
-  click(/批选高置信/);
+  await selectBatch();
   click("确认录入 1 张");
   await screen.findByText(/分配已变化/);
   assert.equal(button("确认录入 1 张").disabled, true);
@@ -159,9 +170,92 @@ test("shared filter includes all rivals, limits auto selection and keeps manual 
   ]);
   click(/^共享候选 2/);
   assert.equal(screen.queryByRole("button", {name: "查看 #1 球员 1"}), null);
-  click(/批选高置信/);
+  await selectBatch();
   assert.equal(button("确认录入 1 张").disabled, false);
   click("查看 #3 球员 3");
   assert.match(document.body.textContent, /已被 #2 选中/);
   assert.doesNotMatch(document.body.textContent, /精确匹配/);
+});
+
+const proxy = "/v1/purchase-cost/review/photos/" + "a".repeat(64);
+
+test("missing photos, an unverified ad and a wrong version cannot be selected singly or in bulk", async () => {
+  const {posts} = await openQueue([
+    row(639, {image_front_url: null, image_back_url: null, candidates: [unit(639, {
+      comparison_status: "missing_both", comparison_image_url: null, image_urls: [],
+    })]}),
+    row(1255, {candidates: [unit(1255, {comparison_status: "unverified", comparison_image_url: null,
+      image_urls: ["https://images.cardhobby.com/ad.jpg"]})]}),
+    row(76, {candidates: [unit(76, {can_confirm: false, review_reason: "平行版本冲突"})]}),
+    row(80, {image_front_url: null}),
+    row(81, {candidates: [unit(81, {comparison_image_url: proxy + "?fake"})]}),
+    row(82, {candidates: [unit(82, {comparison_status: "missing_order", comparison_image_url: null})]}),
+    row(83, {candidates: [unit(83, {comparison_status: "missing_stock"})]}),
+    row(84, {candidates: [unit(84, {comparison_status: undefined})]}),
+    row(86, {candidates: [unit(86, {comparison_image_url: proxy, image_urls: []})]}),
+    row(85),
+  ]);
+  assert.ok(screen.getByText("缺少库存正面图"));
+  assert.ok(screen.getByText("缺少订单卡图"));
+  assert.equal(button("选用此订单").disabled, true);
+  click("查看 #1255 球员 1255");
+  assert.ok(screen.getByText("订单卡图未核实"));
+  assert.equal(screen.queryByAltText("订单对照图"), null);
+  assert.equal(document.querySelector('img[src*="ad.jpg"]'), null);
+  assert.equal(button("选用此订单").disabled, true);
+  click("查看 #76 球员 76");
+  assert.match(screen.getByRole("alert").textContent, /平行版本冲突/);
+  assert.equal(button("选用此订单").disabled, true);
+  await selectBatch();
+  click("确认录入 1 张");
+  await screen.findByText(/已录入 1 张/);
+  assert.deepEqual(posts[0].selections.map(s => s.item_id), ["card-85"]);
+});
+
+test("the comparison uses the designated front and accepts only exact protected photo paths", async () => {
+  await openQueue([row(1, {candidates: [unit(1, {comparison_image_url: proxy,
+    image_urls: ["https://images.cardhobby.com/back.jpg", proxy, proxy + "/extra", "//host" + proxy]})]})]);
+  assert.equal(screen.getByAltText("订单对照图").getAttribute("src"), proxy);
+  assert.deepEqual(screen.getAllByAltText("订单商品快照").map(img => img.getAttribute("src")),
+    ["https://images.cardhobby.com/back.jpg", proxy]);
+  assert.equal(button("选用此订单").disabled, false);
+});
+
+test("broken front and order images drop existing selections, stay blocked after navigation and explain why", async () => {
+  await openQueue([row(1), row(2, {candidates: [unit(2, {comparison_image_url: proxy, image_urls: [proxy]})]})]);
+  await selectBatch();
+  assert.ok(button("确认录入 2 张"));
+  fireEvent.error(screen.getByAltText("订单对照图"));
+  assert.ok(screen.getByText("订单卡图加载失败"));
+  assert.ok(button("确认录入 1 张"));
+  assert.equal(button("选用此订单").disabled, true);
+  click("查看 #2 球员 2");
+  fireEvent.error(await screen.findByAltText("#2 库存正面"));
+  assert.ok(screen.getByText("库存正面图加载失败"));
+  assert.equal(button("确认录入 0 张").disabled, true);
+  click("查看 #1 球员 1");
+  assert.equal(button(/批选高置信/).disabled, true);
+  assert.equal(button("选用此订单").disabled, true);
+});
+
+test("bulk preflight skips broken photos on pages never opened, with no blind write", async () => {
+  const rows = Array.from({length: 28}, (_, i) => row(i+1));
+  rows[26] = row(27, {candidates: [unit(27, {comparison_image_url: proxy, image_urls: [proxy]})]});
+  const {posts} = await openQueue(rows, {broken: [proxy, "/front-28.jpg"]});
+  await selectBatch();
+  assert.equal(posts.length, 0);
+  click("确认录入 26 张");
+  await screen.findByText(/已录入 26 张/);
+  assert.equal(posts[0].selections.some(s => ["card-27", "card-28"].includes(s.item_id)), false);
+});
+
+test("manual selection cannot race a failed load before the browser displays the order photo", async () => {
+  const {posts} = await openQueue([row(1, {tier: "review", suggested_unit_id: null,
+    candidates: [unit(1, {review_tier: "review"})]})], {broken: ["/front-1.jpg"]});
+  click("选用此订单");
+  assert.equal(button("确认录入 0 张").disabled, true);
+  await screen.findByText("库存正面图加载失败");
+  assert.equal(button("选用此订单").disabled, true);
+  assert.equal(button("确认录入 0 张").disabled, true);
+  assert.equal(posts.length, 0);
 });

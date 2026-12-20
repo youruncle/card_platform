@@ -6,12 +6,13 @@ from uuid import UUID
 from card_platform.config import get_settings
 from card_platform.domain.card_identity import CardIdentityResolver, normalize_text
 from card_platform.purchase_cost import OrderCapture, evidence_hash, order_errors, prepare_purchase_recall
-from card_platform.purchase_cost_allocation import allocate
+from card_platform.purchase_cost_allocation import allocate, plausible_edition
 from card_platform.purchase_cost_archive import PurchaseArchive, fingerprint
 from card_platform.purchase_cost_catalog import product_recall_fields
 from card_platform.purchase_cost_images import printed_key, small_card_number_typo
 from card_platform.purchase_cost_inference import inference_key
 from card_platform.purchase_cost_knowledge import load_purchase_cost_knowledge, scoped_purchase_cost_knowledge
+from card_platform.purchase_cost_review_photos import ReviewPhotos
 from card_platform.purchase_cost_service import FIELD_GATE_KEY, owner_lock
 from card_platform.purchase_cost_shipping import apply_collect_shipping_policy
 from card_platform.purchase_cost_visual import load_purchase_visual_reviews
@@ -28,7 +29,9 @@ class ReviewLines:
 
     def __init__(self, lines):
         self.entries = []
+        self.sources = {}
         for entry in lines:
+            self.sources[str(entry[0]['id'])] = (entry[1], entry[3])
             text, numbers = product_recall_fields(entry[3])
             self.entries.append((entry, normalize_text(text), next(iter(numbers)) if len(numbers) == 1 else None))
 
@@ -103,7 +106,9 @@ async def review(conn, owner, service, *, lock=False):
           AND NOT EXISTS (SELECT 1 FROM cardhobby_cost_assignment a WHERE a.collection_item_id=ci.id)
         ORDER BY ci.display_id"""
     rows = await (await conn.execute(query + (' FOR UPDATE OF ci' if lock else ''), (owner,))).fetchall()
-    cards = {str(row['id']): service.prepare_card(row) for row in rows}
+    cards = {}
+    for row in rows:
+        cards[str(row['id'])] = await asyncio.to_thread(service.prepare_card, row, verify_photos=True)
     units = await _pool(conn, owner, service)
     notice = ''
     if units is None:
@@ -113,6 +118,8 @@ async def review(conn, owner, service, *, lock=False):
     choices = {}
     if units and cards:
         lines = ReviewLines(service.prepare_lines(owner, units))
+        settings = get_settings()
+        photos = ReviewPhotos(PurchaseArchive.configured(settings, owner), settings.resolved_upload_dir)
         knowledge = await load_purchase_cost_knowledge(conn, cards.values())
         decisions = await _observations(conn, owner)
         for key, card in cards.items():
@@ -126,6 +133,11 @@ async def review(conn, owner, service, *, lock=False):
             recalled = prepare_purchase_recall(card, knowledge)
             options, _ = service.score_units(card, item, lines.for_card(card, recalled, observed),
                                              knowledge, visual, observed, recalled)
+            for option in options:
+                if not plausible_edition(option):
+                    continue
+                source = lines.sources[option['unit_id']]
+                option.update(await asyncio.to_thread(photos.bind, card, option, *source))
             if gate.get('status') == 'incomplete':
                 for option in options:
                     option['automatic'] = False
@@ -133,7 +145,7 @@ async def review(conn, owner, service, *, lock=False):
             choices[key] = options
 
     plan = allocate(cards, choices, automatic_available=not notice)
-    revision = fingerprint(['global-purchase-v1', owner, cards, plan, notice])
+    revision = fingerprint(['global-purchase-v2', owner, cards, plan, notice])
     if not lock:
         # Hash and persist complete evidence, but keep internal model observations
         # out of the page that lists the entire account.
@@ -148,7 +160,8 @@ async def review(conn, owner, service, *, lock=False):
              **plan[key])
         for key, card in cards.items()
     ]
-    result.sort(key=lambda r: ('high', 'review', 'unmatched').index(r['tier']))
+    result.sort(key=lambda r: (('high', 'review', 'unmatched').index(r['tier']),
+                               not any(c['can_confirm'] for c in r['candidates'])))
     return dict(revision=revision, rows=result, automatic_available=not notice, notice=notice)
 
 
@@ -192,6 +205,6 @@ async def commit_review(conn, owner, service, revision, *, selections=None, limi
             automatic += int(recommended)
             snapshot = dict(option, review_revision=revision, inventory_label=row['label'],
                             suggested_unit_id=row['suggested_unit_id'], automatic=recommended,
-                            allocation_version='global-purchase-v1')
+                            allocation_version='global-purchase-v2')
             await service.record_cost(conn, owner, UUID(row['item_id']), snapshot, recommended)
         return dict(recorded=len(selected), automatic=automatic)

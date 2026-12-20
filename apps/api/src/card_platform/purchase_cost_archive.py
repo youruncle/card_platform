@@ -169,6 +169,16 @@ class PurchaseArchive:
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def review_gallery(self, line):
+        """Keep original indices even when one of the cached files disappeared."""
+        try:
+            gallery, hashes = self._gallery_metadata(line, self.FRESH_SECONDS)
+            if not all(isinstance(key, str) and re.fullmatch('[a-f0-9]{64}', key) for key in hashes):
+                return None
+            return gallery, hashes
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
     def _gallery_metadata(self, line, max_age):
         row = self.read('galleries', self.line_key(line), max_age=max_age)
         if not isinstance(row, dict):

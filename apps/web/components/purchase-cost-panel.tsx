@@ -1,6 +1,7 @@
 "use client";
 import React, { useEffect, useRef, useState } from "react";
 import { actCostJob, confirmCost, createCostJob, finishCostSearchStep, getCostAudit, getCostJob, getCostSearchPlan, listCostJobs, type CostAudit, type CostJob, type CostSearchResult, type CostCandidate } from "../lib/api";
+import {orderPhotoSrc, validImage} from "../lib/purchase-cost-photos";
 import { CardHobbyConnectionError, CardHobbyLoginError, connectCostSearch, searchCardHobbyOrders, resolveCostSearchWithFallback } from "../lib/cardhobby-cost-search";
 import { CardHobbyAccountForm } from "./cardhobby-account-form";
 import { recordedCostMessage } from "../lib/use-purchase-cost-lookup";
@@ -274,10 +275,6 @@ function matchLabel(candidate: CostCandidate) {
   }
 }
 
-function validImage(url: string) {
-  return /^https:\/\/images\.cardhobby\.com\/[^?#\s\\]+$/i.test(url);
-}
-
 function OrderLink({candidate}: {candidate: CostCandidate}) {
   // A capture may originate on an order-list page or a specific receipt.
   const source = candidate.source_url?.match(/^https:\/\/(?:www\.)?cardhobby\.com\.cn\/order\/(?:myorders(?:\?page=\d+)?|detail\/(\d+))\/?$/i);
@@ -285,18 +282,13 @@ function OrderLink({candidate}: {candidate: CostCandidate}) {
   return <a href={candidate.source_url} target="_blank" rel="noreferrer">查看来源订单</a>;
 }
 
-function SnapshotImage({url, alt = "订单商品快照"}: {url: string; alt?: string}) {
+function SnapshotImage({url, onFailure}: {url: string; onFailure?: (url: string) => void}) {
   const [failed, setFailed] = useState(false);
   if (failed) return <p role="status">商品图片加载失败，已保留订单信息。</p>;
   return <a href={url} target="_blank" rel="noreferrer">
-    <img src={url} alt={alt} referrerPolicy="no-referrer" onError={() => setFailed(true)}
+    <img src={url} alt="订单商品快照" referrerPolicy="no-referrer" onError={() => {setFailed(true); onFailure?.(url);}}
       style={{maxWidth:"min(200px, 100%)",maxHeight:280,objectFit:"contain"}}/>
   </a>;
-}
-
-export function OrderComparisonImage({candidate}: {candidate: CostCandidate}) {
-  const image = candidate.image_urls.find(validImage);
-  return image ? <figure><SnapshotImage key={image} url={image} alt="订单对照图"/><figcaption>卡淘订单</figcaption></figure> : null;
 }
 
 const allocationLabels = {
@@ -306,9 +298,9 @@ const allocationLabels = {
   manual: "人工选择",
 };
 
-export function OrderEvidenceSnapshot({candidate}: {candidate:CostCandidate}) {
+export function OrderEvidenceSnapshot({candidate, onImageFailure}: {candidate:CostCandidate; onImageFailure?: (url: string) => void}) {
   const warnings = [...new Set([...(candidate.inference_warnings ?? []), ...(candidate.missing ?? [])])];
-  const images = [...new Set(candidate.image_urls.filter(validImage))];
+  const images = [...new Set(candidate.image_urls.map(orderPhotoSrc).filter((url): url is string => !!url))];
   const captured = candidate.snapshot_at && new Date(candidate.snapshot_at);
   const product = candidate.item_url && /^https:\/\/(?:www\.)?cardhobby\.com\.cn\/market\/item\/\d{1,40}\/?$/i.test(candidate.item_url);
   return <section className="cost-order-snapshot">
@@ -334,7 +326,7 @@ export function OrderEvidenceSnapshot({candidate}: {candidate:CostCandidate}) {
     {candidate.visual_inference?.verdict === "uncertain" && <p>仅凭图片无法确定同款，匹配结果还参考了其他订单证据。</p>}
     {warnings.length > 0 && <p role="note">待核对 · {warnings.join("、")}</p>}
     {images.length ? <>
-      <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>{images.map(url=><SnapshotImage key={candidate.unit_id + url} url={url}/>)}</div>
+      <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>{images.map(url=><SnapshotImage key={candidate.unit_id + url} url={url} onFailure={onImageFailure}/>)}</div>
       <p>快照保留录入时的标题、价格和图片链接。商品图由卡淘提供。</p>
     </> : <p>该订单没有可用的商品图片，标题和价格证据仍保留。</p>}
     <div style={{display:"flex",gap:12,flexWrap:"wrap"}}>

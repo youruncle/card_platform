@@ -415,17 +415,29 @@ class PurchaseCostService:
         return self.prepare_card(card)
 
     @staticmethod
-    def prepare_card(card):
+    def prepare_card(card, *, verify_photos=False):
         # A replaced file at the same URL must invalidate a purchase observation.
         settings = get_settings()
         upload_dir = settings.resolved_upload_dir
         card['image_content_hashes'] = {}
         for side in ('front', 'back'):
             image_url = card.get('image_' + side + '_url') or ''
-            path = (upload_dir / image_url.removeprefix('/uploads/')).resolve()
-            if (image_url.startswith('/uploads/') and path.parent == upload_dir
-                    and path.is_file() and path.stat().st_size <= settings.max_image_bytes):
-                card['image_content_hashes'][side] = hashlib.sha256(path.read_bytes()).hexdigest()
+            path = upload_dir / image_url.removeprefix('/uploads/')
+            if verify_photos:
+                from card_platform.purchase_cost_review_photos import photo_bytes
+                photo = (photo_bytes(path, max_bytes=settings.max_image_bytes)
+                         if image_url.startswith('/uploads/') and path.parent == upload_dir else None)
+                if not photo:
+                    card['image_' + side + '_url'] = None
+                    continue
+                content = photo[0]
+            else:
+                path = path.resolve()
+                if not (image_url.startswith('/uploads/') and path.parent == upload_dir
+                        and path.is_file() and path.stat().st_size <= settings.max_image_bytes):
+                    continue
+                content = path.read_bytes()
+            card['image_content_hashes'][side] = hashlib.sha256(content).hexdigest()
         from card_platform.domain.recognition_evidence import purchase_identity_view
         return purchase_identity_view(card, card.pop('cost_recognition_evidence', None))
 

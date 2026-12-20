@@ -1158,6 +1158,8 @@ export type CostCandidate = {
 };
 export type CostReviewCandidate = CostCandidate & {
   review_tier: "high" | "review"; review_reason: string; competitors: number; can_confirm: boolean;
+  comparison_image_url: string | null;
+  comparison_status: "ready" | "missing_stock" | "missing_order" | "missing_both" | "unverified";
 };
 export type CostReviewRow = {
   item_id: string; display_id: number; label: string;

@@ -125,6 +125,25 @@ async def domain(call):
         raise translate_domain_error(error) from error
 
 
+@router.get("/review/photos/{key}")
+def review_photo(key: str, user: AuthenticatedUser = Depends(current_user)):
+    from card_platform.config import get_settings
+    from card_platform.purchase_cost_archive import PurchaseArchive
+    from card_platform.purchase_cost_review_photos import photo_bytes
+
+    archive = PurchaseArchive.configured(get_settings(), user.id)
+    try:
+        photo = photo_bytes(archive.path('blobs', key), key)
+    except ValueError:
+        photo = None
+    if not photo:
+        raise HTTPException(404, '找不到可核验的订单图片')
+    content, media = photo
+    return Response(content, media_type=media, headers={
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+    })
+
+
 @router.get("/review")
 async def cost_review(
     response: Response, user: AuthenticatedUser = Depends(current_user),

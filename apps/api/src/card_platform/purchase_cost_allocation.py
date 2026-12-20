@@ -176,11 +176,38 @@ def _checklist(card):
                  for k in ('player_name', 'brand_name', 'product_name', 'card_number'))
 
 
+def plausible_edition(candidate):
+    """Subject recall by itself is not an actionable order. Reject explicit artwork differences."""
+    decision = candidate.get('visual_inference') or {}
+    observed = decision.get('observations') or {}
+    if (decision.get('verdict') == 'different' or observed.get('design_match') == 'different'
+            or (observed.get('finish_match') == 'different' and observed.get('finish_basis') != 'reflection')):
+        return False
+    if '产品' not in candidate.get('missing', ()):
+        return True
+    anchors = {'卡号一致', '限编分子与总数一致', 'Insert 一致', '库存来源链接与商品编号一致'}
+    return bool(anchors.intersection(candidate.get('reasons', ()))
+                or (observed.get('design_match') == 'same' and observed.get('roster_match')
+                    and observed.get('front_back_consistent')))
+
+
+_PHOTO_GAPS = {
+    'missing_stock': '缺少可核对的库存正面图',
+    'missing_order': '缺少可核对的订单正面图',
+    'missing_both': '缺少库存和订单正面图',
+    'unverified': '无法确认哪张是订单卡牌正面',
+}
+
+
 def _eligibility(candidate, available, card, seasons):
     if not available:
         return False, False, '当前订单范围未核实'
     if candidate.get('conflicts') or candidate.get('currency') != 'CNY' or not candidate.get('evidence_hash'):
         return False, False, '身份冲突或订单凭证不完整'
+    status = candidate.get('comparison_status')
+    front = candidate.get('comparison_image_url')
+    if status != 'ready' or not front or front not in candidate.get('image_urls', ()):
+        return False, False, _PHOTO_GAPS.get(status, '缺少可核对的正面图')
     if any(candidate.get(field) is None for field in ('snapshot_at', 'card_price', 'shipping', 'order_shipping')):
         return False, False, '订单快照或费用不完整'
     if candidate.get('status') not in ('已完成', '完成') or candidate.get('order_paid_total') is None:
@@ -204,7 +231,7 @@ def _eligibility(candidate, available, card, seasons):
             and len(seasons) == 1 and {'球员姓名或知识库别名一致', '品牌一致', '产品一致',
                                       'Insert 一致', '卡号一致'} <= set(candidate['reasons'])):
         return True, True, '标题缺年份，球员、品牌、产品、特卡及卡号一致，待补库存仅一个赛季'
-    return True, False, '需核对' + '、'.join(missing or ['卡片版本或商品图'])
+    return True, False, '正面图案相近，需核对' + '、'.join(missing or ['卡片版本或商品图'])
 
 
 def _unit_key(c):
@@ -221,6 +248,10 @@ def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, autom
     for key in sorted(cards, key=lambda k: (cards[k].get('display_id', 0), k)):
         graph[key], choices[key] = [], []
         for candidate in sorted(candidates.get(key, ()), key=_unit_key):
+            if not plausible_edition(candidate):
+                continue
+            if candidate.get('comparison_status') == 'ready' and candidate.get('artwork_supported') is not True:
+                continue
             unit = candidate['unit_id']
             allowed, high, why = _eligibility(candidate, automatic_available, cards[key],
                                                seasons[_checklist(cards[key])])
@@ -261,7 +292,8 @@ def allocate(cards: dict[str, dict], candidates: dict[str, list[dict]], *, autom
                 option['review_reason'] = '存在多种分配，需核对实物或版本'
         options.sort(key=lambda c: (c['unit_id'] != suggestion, not c['can_confirm'],
                                     c['unit_id'] not in eligible, -float(c.get('confidence', 0))))
+        no_match = ('已排除版式冲突或缺少同款依据的订单' if candidates.get(key) else '暂无可用的同款订单件')
         result[key] = dict(tier='high' if suggestion else 'review' if options else 'unmatched',
-                           reason=options[0]['review_reason'] if options else '暂无可用的同款订单件',
+                           reason=options[0]['review_reason'] if options else no_match,
                            suggested_unit_id=suggestion, candidates=options)
     return result

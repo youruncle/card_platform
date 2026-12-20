@@ -4,17 +4,21 @@ import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from io import BytesIO
 from threading import Barrier
 
+import psycopg
 import pytest
+from PIL import Image
 
 from card_platform.config import get_settings
-from card_platform.purchase_cost_archive import PurchaseArchive
+from card_platform.purchase_cost_archive import PurchaseArchive, fingerprint
+from card_platform.purchase_cost_catalog import CONTRACT
 from card_platform.repository import ConflictError, PortfolioRepository
 from test_cardhobby_account import CREDENTIALS
 from test_cardhobby_account_postgres import remote as mock_account
 from test_purchase_cost_postgres import client as postgres_client
-from test_purchase_cost_postgres import order, register
+from test_purchase_cost_postgres import order, preview, register
 
 client = postgres_client
 remote = mock_account
@@ -22,12 +26,31 @@ pytestmark = pytest.mark.skipif("TEST_DATABASE_URL" not in os.environ, reason="n
 REVIEW = "/v1/purchase-cost/review"
 
 
-def stock(client, owner, *, zero=False, source=None):
+def photo(role):
+    colors = {"stock": "navy", "front": "blue", "advertisement": "orange", "unknown": "gray"}
+    data = BytesIO()
+    if role in ("stock", "front"):
+        # A textured paired card, rotated in the listing. Flat swatches aren't artwork.
+        import random
+        image = Image.frombytes("L", (96, 128), random.Random(372).randbytes(96 * 128)).resize((288, 384))
+        if role == "front":
+            image = image.transpose(Image.Transpose.ROTATE_90)
+    else:
+        image = Image.new("RGB", (96, 128), colors[role])
+    image.save(data, format="JPEG")
+    return data.getvalue()
+
+
+def photo_url(role):
+    return f"{REVIEW}/photos/{hashlib.sha256(photo(role)).hexdigest()}"
+
+
+def stock(client, owner, *, zero=False, source=None, front=True, insert="Bounce House"):
     payload = dict(
         owner_id=owner,
         card=dict(
             player_name="Test Player", brand_name="Topps", product_name="NBA Hoops",
-            season_start=2025, insert_name="Bounce House", parallel_name="Gold", card_number="8721",
+            season_start=2025, insert_name=insert, parallel_name="Gold", card_number="8721",
         ),
     )
     if zero:
@@ -36,7 +59,16 @@ def stock(client, owner, *, zero=False, source=None):
         payload["notes"] = f"购入来源：{source}"
     result = client.post("/v1/portfolio/items", json=payload)
     assert result.status_code == 201, result.text
-    return result.json()["id"]
+    card = result.json()["id"]
+    if front:
+        name = f"{card}.jpg"
+        (get_settings().resolved_upload_dir / name).write_bytes(photo("stock"))
+        with psycopg.connect(os.environ["TEST_DATABASE_URL"]) as conn:
+            conn.execute(
+                "UPDATE collection_item SET image_front_url=%s WHERE owner_id=%s AND id=%s",
+                (f"/uploads/{name}", owner, card),
+            )
+    return card
 
 
 def receipt(n, price="10.00", *, quantity=1):
@@ -53,7 +85,22 @@ def receipt(n, price="10.00", *, quantity=1):
     return capture
 
 
-def sync(client, *orders):
+def sync(client, owner, *orders, roles=("front",)):
+    archive = PurchaseArchive.configured(get_settings(), owner)
+    for capture in orders:
+        line = capture["lines"][0]
+        urls = [f"https://images.cardhobby.com/{line['item_id']}-{i}.jpg" for i in range(len(roles))]
+        line["image_urls"] = urls[:1]
+        gallery = dict(source_url=line["item_url"], image_urls=urls)
+        photos = [photo(role) for role in roles]
+        archive.save_gallery(line, gallery, photos)
+        binding = dict(contract=CONTRACT, item_id=line["item_id"], item_url=line["item_url"],
+                       image_hashes=[hashlib.sha256(image).hexdigest() for image in photos])
+        observations = dict(single_card="front" in roles, fields=[],
+                            photos=[dict(index=i, role=role) for i, role in enumerate(roles)])
+        archive.write("runs", fingerprint(["product-index", archive.line_key(line)]),
+                      dict(binding=binding, observations=observations, cost_authorized=False))
+        assert archive.product(line) is not None
     result = client.post("/v1/purchase-cost/sync", json={"orders": orders})
     assert result.status_code == 200, result.text
 
@@ -94,7 +141,7 @@ def test_interchangeable_cards_keep_distinct_real_prices_and_snapshots(client):
     owner = register(client)
     cards = [stock(client, owner) for _ in range(2)]
     orders = [receipt(1), receipt(2, "17.25")]
-    sync(client, *orders)
+    sync(client, owner, *orders)
     data = review(client)
     assert review(client) == data
     assert {row["item_id"] for row in data["rows"]} == set(cards)
@@ -115,7 +162,8 @@ def test_interchangeable_cards_keep_distinct_real_prices_and_snapshots(client):
         assert proof["review_tier"] == "high" and proof["competitors"] == 1
         captured = next(o for o in orders if o["external_order_id"] == proof["order_id"])
         assert proof["snapshot_at"] and proof["order_paid_total"] == captured["paid_total"]
-        assert proof["image_urls"] == captured["lines"][0]["image_urls"]
+        assert proof["image_urls"] == [photo_url("front")]
+        assert proof["original_image_urls"] == captured["lines"][0]["image_urls"]
         assert entry["card_price"] == captured["lines"][0]["unit_price"]
         assert entry["shipping"] == captured["shipping"]
         assert len(transactions(client, card)) == 1
@@ -124,7 +172,7 @@ def test_interchangeable_cards_keep_distinct_real_prices_and_snapshots(client):
 def test_one_unit_cannot_fill_two_cards_even_via_manual_batch(client):
     owner = register(client)
     cards = [stock(client, owner) for _ in range(2)]
-    sync(client, receipt(1))
+    sync(client, owner, receipt(1))
     data = review(client)
     choices = [selection(row, row["candidates"][0]) for row in data["rows"]]
     assert choices[0]["unit_id"] == choices[1]["unit_id"]
@@ -141,7 +189,7 @@ def test_global_assignment_reserves_a_linked_source_for_the_only_possible_owner(
     first, second = receipt(1), receipt(2, "17.25")
     flexible = stock(client, owner)
     linked = stock(client, owner, source=first["lines"][0]["item_url"])
-    sync(client, first, second)
+    sync(client, owner, first, second)
     assert auto(client, review(client)).json() == {"recorded": 2, "automatic": 2}
     for card, capture in [(flexible, second), (linked, first)]:
         proof = audit(client, card)["evidence"]
@@ -150,10 +198,11 @@ def test_global_assignment_reserves_a_linked_source_for_the_only_possible_owner(
 
 
 def test_incomplete_identity_needs_user_selection(client):
-    card = stock(client, register(client))
+    owner = register(client)
+    card = stock(client, owner)
     capture = receipt(1)
     capture["lines"][0]["title"] = "2025 Topps NBA Hoops Test Player Gold 卡号 8721"
-    sync(client, capture)
+    sync(client, owner, capture)
     data = review(client)
     row, = data["rows"]
     option, = row["candidates"]
@@ -170,7 +219,7 @@ def test_incomplete_identity_needs_user_selection(client):
 def test_manual_batch_can_swap_suggestions_and_rolls_back_second_write_failure(client, monkeypatch):
     owner = register(client)
     cards = [stock(client, owner) for _ in range(2)]
-    sync(client, receipt(1), receipt(2, "17.25"))
+    sync(client, owner, receipt(1), receipt(2, "17.25"))
     data = review(client)
     choices = [
         selection(row, c) for row in data["rows"] for c in row["candidates"]
@@ -207,11 +256,11 @@ def test_price_change_invalidates_preview_and_manual_zero_is_protected(client):
     manual, card = stock(client, owner, zero=True), stock(client, owner)
     before = transactions(client, manual)
     assert len(before) == 1 and Decimal(before[0]["unit_price"]) == 0
-    sync(client, receipt(1))
+    sync(client, owner, receipt(1))
     old = review(client)
     row, = old["rows"]
     assert row["item_id"] == card
-    sync(client, receipt(1, "20.00"))
+    sync(client, owner, receipt(1, "20.00"))
     assert auto(client, old).status_code == 409
     assert confirm(client, old, [selection(row, row["candidates"][0])]).status_code == 409
     assert not transactions(client, card)
@@ -223,8 +272,9 @@ def test_price_change_invalidates_preview_and_manual_zero_is_protected(client):
 
 
 def test_review_cannot_read_or_consume_another_owners_unit(client):
-    first = stock(client, register(client))
-    sync(client, receipt(1))
+    owner = register(client)
+    first = stock(client, owner)
+    sync(client, owner, receipt(1))
     other, = review(client)["rows"]
     assert other["item_id"] == first
     client.cookies.clear()
@@ -240,7 +290,7 @@ def test_review_cannot_read_or_consume_another_owners_unit(client):
 def test_fifty_selections_from_one_order_are_distinct_and_over_limit_is_atomic(client):
     owner = register(client)
     cards = [stock(client, owner) for _ in range(51)]
-    sync(client, receipt(1, quantity=51))
+    sync(client, owner, receipt(1, quantity=51))
     data = review(client)
     choices = [selection(row, row["candidates"][0]) for row in data["rows"]]
     assert len({c["unit_id"] for c in choices}) == len(cards)
@@ -257,7 +307,7 @@ def test_fifty_selections_from_one_order_are_distinct_and_over_limit_is_atomic(c
 def test_simultaneous_confirms_write_each_transaction_exactly_once(client):
     owner = register(client)
     cards = [stock(client, owner) for _ in range(2)]
-    sync(client, receipt(1), receipt(2, "17.25"))
+    sync(client, owner, receipt(1), receipt(2, "17.25"))
     data = review(client)
     choices = [selection(row, row["candidates"][0]) for row in data["rows"]]
     ready = Barrier(2)
@@ -279,7 +329,7 @@ def test_expired_bound_archive_never_falls_back_to_database_receipts(client, rem
     owner = register(client)
     card = stock(client, owner)
     capture = receipt(1)
-    sync(client, capture)
+    sync(client, owner, capture)
     base = "/v1/purchase-cost/cardhobby"
     assert client.post(base + "/login", json=CREDENTIALS).status_code == 200
     try:
@@ -310,7 +360,7 @@ def test_year_inference_is_labeled_in_the_batch_and_the_saved_snapshot(client):
     cards = [stock(client, owner) for _ in range(2)]
     capture = receipt(1)
     capture["lines"][0]["title"] = "Topps NBA Hoops Test Player Gold Bounce House 卡号 8721"
-    sync(client, capture)
+    sync(client, owner, capture)
     plan = review(client)
     first, remaining = plan["rows"]
     assert first["tier"] == "high" and remaining["tier"] == "review"
@@ -320,3 +370,114 @@ def test_year_inference_is_labeled_in_the_batch_and_the_saved_snapshot(client):
     assert proof["match_method"] == "inferred" and "缺年份" in proof["review_reason"]
     assert proof["order_paid_total"] == capture["paid_total"]
     assert sum(len(transactions(client, card)) for card in cards) == 1
+
+
+def assert_cannot_record(client, card, data, option):
+    row, = data["rows"]
+    assert row["tier"] != "high" and row["suggested_unit_id"] is None
+    assert not any(c["can_confirm"] for c in row["candidates"])
+    assert auto(client, data).json() == {"recorded": 0, "automatic": 0}
+    assert confirm(client, data, [selection(row, option)]).status_code == 409
+    assert not transactions(client, card) and audit(client, card) is None
+
+
+@pytest.mark.parametrize("front,roles", [
+    (False, ("front",)),
+    (True, ("advertisement",)),
+    (False, ("advertisement",)),
+    (True, ("unknown",)),
+])
+def test_image_gaps_block_automatic_and_forged_manual_selection(client, front, roles):
+    owner = register(client)
+    card = stock(client, owner, front=front)
+    sync(client, owner, receipt(1), roles=roles)
+    data = review(client)
+    row, = data["rows"]
+    if "front" in roles:
+        candidate, = row["candidates"]
+        assert candidate["comparison_status"] == "missing_stock"
+    else:
+        for candidate in row["candidates"]:
+            assert candidate["comparison_status"] in {"missing_order", "missing_both", "unverified"}
+            assert not candidate["comparison_image_url"] and not candidate["image_urls"]
+    # A client can know a valid item id and evidence hash from the individual lookup.
+    option, = preview(client, card)["candidates"]
+    assert_cannot_record(client, card, data, option)
+
+
+def test_first_advertisement_is_skipped_in_favor_of_bound_second_photo(client):
+    owner = register(client)
+    card = stock(client, owner)
+    capture = receipt(1)
+    sync(client, owner, capture, roles=("advertisement", "front"))
+    data = review(client)
+    row, = data["rows"]
+    candidate, = row["candidates"]
+    url = photo_url("front")
+    assert candidate["comparison_status"] == "ready"
+    assert candidate["comparison_image_url"] == url
+    assert candidate["image_urls"] == [url]
+    response = client.get(url)
+    assert response.status_code == 200 and response.content == photo("front")
+    assert auto(client, data).json() == {"recorded": 1, "automatic": 1}
+    proof = audit(client, card)["evidence"]
+    assert proof["image_urls"] == [url]
+    line = capture["lines"][0]
+    gallery, _ = PurchaseArchive.configured(get_settings(), owner).gallery(line)
+    assert proof["original_image_urls"] == gallery["image_urls"][1:]
+    assert client.get(url).content == photo("front")
+    client.cookies.clear()
+    register(client)
+    assert client.get(url).status_code == 404
+
+
+def test_same_player_without_product_and_insert_proof_does_not_enter_review(client):
+    owner = register(client)
+    card = stock(client, owner, insert=None)
+    capture = receipt(1)
+    capture["lines"][0]["title"] = "2025 Topps Test Player Gold Bounce House"
+    sync(client, owner, capture)
+    option, = preview(client, card)["candidates"]
+    assert {"产品", "库存未确认 Insert"} <= set(option["missing"])
+    data = review(client)
+    row, = data["rows"]
+    assert row["tier"] == "unmatched" and not row["candidates"]
+    assert_cannot_record(client, card, data, option)
+
+
+@pytest.mark.parametrize("lost", ["stock", "order"])
+def test_deleted_original_invalidates_preview_and_rejects_replayed_unit(client, lost):
+    owner = register(client)
+    card = stock(client, owner)
+    sync(client, owner, receipt(1))
+    data = review(client)
+    row, = data["rows"]
+    option, = row["candidates"]
+    assert row["tier"] == "high" and option["comparison_status"] == "ready"
+    if lost == "stock":
+        original = get_settings().resolved_upload_dir / f"{card}.jpg"
+    else:
+        archive = PurchaseArchive.configured(get_settings(), owner)
+        original = archive.path("blobs", hashlib.sha256(photo("front")).hexdigest())
+    original.unlink()
+    assert auto(client, data).status_code == 409
+    assert confirm(client, data, [selection(row, option)]).status_code == 409
+    current = review(client)
+    assert data["revision"] != current["revision"]
+    assert_cannot_record(client, card, current, option)
+
+
+def test_wrong_front_blocks_a_perfect_title_even_with_working_photo_urls(client):
+    owner = register(client)
+    card = stock(client, owner)
+    sync(client, owner, receipt(1))
+    first = review(client)
+    option, = first["rows"][0]["candidates"]
+    assert first["rows"][0]["tier"] == "high"
+    # The title and order gallery are unchanged. The inventory image is now
+    # a different valid JPEG, so neither a cached pick nor a new one may pass.
+    (get_settings().resolved_upload_dir / f"{card}.jpg").write_bytes(photo("advertisement"))
+    assert auto(client, first).status_code == 409
+    current = review(client)
+    assert current["rows"][0]["candidates"] == []
+    assert_cannot_record(client, card, current, option)

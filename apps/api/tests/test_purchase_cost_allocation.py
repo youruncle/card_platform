@@ -17,6 +17,7 @@ def unit(key, price="10.00", **fields):
         "ordered_at": "2025-01-01", "status": "已完成", "snapshot_at": "2025-01-02",
         "card_price": price, "shipping": "1.00", "order_shipping": "1.00", "currency": "CNY",
         "order_paid_total": str(float(price) + 1), "evidence_hash": "a" * 64,
+        "comparison_status": "ready", "artwork_supported": True, "comparison_image_url": "front.jpg", "image_urls": ["front.jpg"],
         "reasons": ["卡号一致"], "conflicts": [], "missing": [], **fields,
     }
 
@@ -156,3 +157,29 @@ def test_batch_product_index_keeps_subject_checklist_typo_visual_and_source_path
     key = inference_key(inventory, inputs[4][1], "4")
     matches = index.for_card(inventory, recall, {key: {"verdict": "uncertain"}})
     assert [row[0]["id"] for row in matches] == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize('status', ['missing_both', 'missing_order', 'missing_stock', 'unverified', None])
+def test_no_paired_comparison_means_no_manual_or_automatic_cost(status):
+    option = unit('1', comparison_status=status, comparison_image_url=None)
+    row = allocate({'card': card(1)}, {'card': [option]})['card']
+    assert row['tier'] == 'review' and not row['suggested_unit_id']
+    assert not row['candidates'][0]['can_confirm']
+
+
+def test_subject_and_year_are_not_an_edition_and_visual_mismatch_vetoes_exact_titles():
+    generic = unit('1', automatic=False, reasons=['球员姓名或知识库别名一致', '年份一致', '品牌一致'],
+                   missing=['产品', '库存未确认 Insert'])
+    different = unit('2', visual_inference={'source': 'purchase_multi_image', 'observations': {'design_match': 'different'}})
+    stock = {**card(2), 'product_name': 'Black Diamond', 'grade_company': 'PSA'}
+    for c in [generic, different]:
+        row = allocate({'a': stock}, {'a': [c]})['a']
+        assert row['tier'] == 'unmatched' and not row['candidates']
+    row = allocate({'a': stock}, {'a': [generic, different, unit('3')]})['a']
+    assert [c['unit_id'] for c in row['candidates']] == ['3']
+
+
+def test_wrong_artwork_vetoes_even_exact_match_and_missing_proof_cannot_confirm():
+    for fields in [dict(artwork_supported=False), dict(artwork_supported=None)]:
+        row = allocate({'a': card(1)}, {'a': [unit('1', **fields)]})['a']
+        assert not row['suggested_unit_id'] and not any(c['can_confirm'] for c in row['candidates'])

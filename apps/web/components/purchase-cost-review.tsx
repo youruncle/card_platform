@@ -6,8 +6,9 @@ import {
   ApiError, assetUrl, confirmCostReview, getCostReview,
   type CostReview, type CostReviewCandidate, type CostReviewRow,
 } from "../lib/api";
-import {PortfolioImage} from "./portfolio-image";
-import {OrderComparisonImage, OrderEvidenceSnapshot} from "./purchase-cost-panel";
+import {checkReviewPhotos, comparisonPhotos, photoIssue, stockPhotoSrc} from "../lib/purchase-cost-photos";
+import {openImageViewer} from "./image-viewer";
+import {OrderEvidenceSnapshot} from "./purchase-cost-panel";
 
 const pageSize = 25;
 const selectionLimit = 50;
@@ -27,14 +28,14 @@ function matches(row: CostReviewRow, query: string) {
 
 // Only use server allocations. Never let a bulk action replace a manual choice
 // or assign the same physical unit twice, even across pages and filters.
-function addSuggestions(rows: CostReviewRow[], picks: Picks) {
+function addSuggestions(rows: CostReviewRow[], picks: Picks, failed: ReadonlySet<string>) {
   const next = new Map(picks);
   const used = new Set(Array.from(picks.values(), unit => unit.unit_id));
   for (const row of rows) {
     if (next.size >= selectionLimit) break;
     if (row.tier !== "high" || next.has(row.item_id)) continue;
     const unit = suggested(row);
-    if (unit?.review_tier !== "high" || !unit.can_confirm || used.has(unit.unit_id)) continue;
+    if (unit?.review_tier !== "high" || !unit.can_confirm || used.has(unit.unit_id) || photoIssue(row, unit, failed)) continue;
     next.set(row.item_id, unit);
     used.add(unit.unit_id);
   }
@@ -138,8 +139,8 @@ export function PurchaseCostReview({onClose, onRecorded}: ReviewProps) {
   </div>;
 }
 
-function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked, saving, onSubmit}: {
-  rows: CostReviewRow[]; picks: Picks; setPicks: (value: Picks) => void;
+function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked: blocked, saving, onSubmit}: {
+  rows: CostReviewRow[]; picks: Picks; setPicks: React.Dispatch<React.SetStateAction<Picks>>;
   skipped: Set<string>; setSkipped: (value: Set<string>) => void;
   locked: boolean; saving: boolean; onSubmit: () => void;
 }) {
@@ -147,6 +148,12 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked, saving
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
   const [activeId, setActiveId] = useState("");
+  const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
+  const latestFailures = useRef(failed);
+  const probe = useRef<AbortController | null>(null);
+  const [checking, setChecking] = useState(false);
+  const locked = blocked || checking;
+  useEffect(() => () => probe.current?.abort(), []);
   const counts = {all: 0, high: 0, shared: 0, review: 0, unmatched: 0, selected: 0, skipped: 0};
   const selectedBy = new Map<string, number>();
   const search = query.trim().toLowerCase();
@@ -170,12 +177,54 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked, saving
   const current = Math.min(page, pages - 1);
   const items = visible.slice(current * pageSize, (current + 1) * pageSize);
   const active = items.find(row => row.item_id === activeId) ?? items[0];
-  const batch = filter === "skipped" ? picks : addSuggestions(visible, picks);
+  const batch = filter === "skipped" ? picks : addSuggestions(visible, picks, failed);
   const totalFen = Array.from(picks.values()).reduce((sum, unit) => sum + Math.round(Number(unit.total_cost) * 100), 0);
   const hidden = picks.size - visible.filter(row => picks.has(row.item_id)).length;
 
+  function withoutFailures(source: Picks, failures: ReadonlySet<string>) {
+    const next = new Map(source);
+    for (const row of rows) {
+      const unit = source.get(row.item_id);
+      if (unit && photoIssue(row, unit, failures)) next.delete(row.item_id);
+    }
+    return next;
+  }
+
+  function imageFailed(url: string) {
+    if (latestFailures.current.has(url)) return;
+    const failures = new Set(latestFailures.current).add(url);
+    latestFailures.current = failures;
+    setFailed(failures);
+    setPicks(current => withoutFailures(current, failures));
+  }
+
+  async function selectChecked(next: Picks, targets: CostReviewRow[]) {
+    const urls = new Set<string>();
+    for (const row of targets) {
+      const unit = next.get(row.item_id);
+      if (unit && picks.get(row.item_id) !== unit) {
+        const {stock, order} = comparisonPhotos(row, unit);
+        if (stock && order) {urls.add(stock); urls.add(order);}
+      }
+    }
+    const controller = new AbortController();
+    probe.current = controller;
+    setChecking(true);
+    await checkReviewPhotos(urls, controller.signal, imageFailed);
+    if (controller.signal.aborted) return;
+    const checked = withoutFailures(next, latestFailures.current);
+    // A broken replacement must not drop the previous verified choice.
+    for (const [key, unit] of withoutFailures(picks, latestFailures.current)) {
+      if (!checked.has(key)) checked.set(key, unit);
+    }
+    setPicks(checked);
+    setChecking(false);
+  }
+
   function conflict(row: CostReviewRow, unit: CostReviewCandidate): string {
-    if (!unit.can_confirm) return "此候选暂不可录入";
+    const issue = photoIssue(row, unit, failed);
+    if (issue) return issue;
+    if (!unit.can_confirm) return unit.review_reason || "此候选暂不可录入";
     const owner = selectedBy.get(unit.unit_id);
     if (owner != null && owner !== row.display_id) return `已被 #${owner} 选中，每件商品只能使用一次`;
     if (picks.size >= selectionLimit && !picks.has(row.item_id)) return "已选满 50 张，请先提交本批";
@@ -185,8 +234,12 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked, saving
   function choose(row: CostReviewRow, unit?: CostReviewCandidate) {
     if (locked || (unit && conflict(row, unit))) return;
     const next = new Map(picks);
-    if (unit) next.set(row.item_id, unit);
-    else next.delete(row.item_id);
+    if (unit) {
+      next.set(row.item_id, unit);
+      void selectChecked(next, [row]);
+      return;
+    }
+    next.delete(row.item_id);
     setPicks(next);
   }
 
@@ -202,6 +255,7 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked, saving
   }
 
   return <>
+    {!!failed.size && <div className="review-banner warning" role="status">部分图片加载失败，缺少正面对照的卡片已排除。请刷新后重试。</div>}
     <div className="review-tools">
       <div className="review-filters">
         {(Object.keys(filters) as Filter[]).map(key => <button key={key} type="button" aria-pressed={filter === key}
@@ -250,13 +304,13 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked, saving
         </div>
       </section>
       {active ? <ReviewDetails key={active.item_id} row={active} selected={picks.get(active.item_id)} locked={locked}
-        skipped={filter === "skipped"} onSkip={() => toggleSkip(active)}
+        skipped={filter === "skipped"} onSkip={() => toggleSkip(active)} failed={failed} onFailure={imageFailed}
         conflict={unit => conflict(active, unit)} onChoose={unit => choose(active, unit)}/>
         : <p className="review-empty">切换分组或搜索其他卡片，查看订单依据。</p>}
     </div>
     <footer className="review-footer">
       <button className="secondary-button" disabled={locked || batch.size === picks.size}
-        onClick={() => setPicks(batch)}>批选高置信{batch.size > picks.size ? ` +${batch.size - picks.size}` : ""}</button>
+        onClick={() => void selectChecked(batch, visible)}>{checking ? "正在检查对照图…" : `批选高置信${batch.size > picks.size ? ` +${batch.size - picks.size}` : ""}`}</button>
       {hidden ? <span className="review-outside">另有 {hidden} 张已选卡不在当前筛选中，也将一起录入</span>
         : <span>当前筛选跨页选取，最多 50 张</span>}
       <div className="review-total">
@@ -270,30 +324,39 @@ function ReviewQueue({rows, picks, setPicks, skipped, setSkipped, locked, saving
   </>;
 }
 
-function ReviewDetails({row, selected, locked, skipped, onChoose, onSkip, conflict}: {
+function ReviewDetails({row, selected, locked, skipped, onChoose, onSkip, conflict, failed, onFailure}: {
   row: CostReviewRow; selected?: CostReviewCandidate; locked: boolean; skipped: boolean;
+  failed: ReadonlySet<string>; onFailure: (url: string) => void;
   onChoose: (unit?: CostReviewCandidate) => void; onSkip: () => void; conflict: (unit: CostReviewCandidate) => string;
 }) {
   const [preview, setPreview] = useState("");
   const unit = row.candidates.find(candidate => candidate.unit_id === preview) ?? selected ?? suggested(row) ?? row.candidates[0];
   const chosen = unit && unit === selected;
   const issue = unit && conflict(unit);
+  const {stock, order, missingOrder} = comparisonPhotos(row, unit);
+  const back = stockPhotoSrc(row, "back");
   const gallery = [
     {src: assetUrl(row.image_front_url), alt: `#${row.display_id} 库存正面`},
     {src: assetUrl(row.image_back_url), alt: `#${row.display_id} 库存背面`},
   ];
+  function photo(label: string, url: string | null, alt: string, empty: string, original?: string | null) {
+    const problem = !url ? empty : failed.has(url) ? `${label}加载失败` : "";
+    return <figure>
+      {url && !problem ? <button className="review-photo" type="button" onClick={() => openImageViewer(original || url, alt, original ? gallery : undefined)}>
+        <img key={url} src={url} alt={alt} referrerPolicy="no-referrer" onError={() => onFailure(url)}/>
+      </button> : <span className="review-placeholder">{problem}</span>}
+      <figcaption>{label}</figcaption>
+    </figure>;
+  }
   return <section className="review-details" aria-label="订单核对">
     <div className="review-inventory">
-      {gallery.map(({src, alt}, i) => src && <figure key={alt}>
-        <PortfolioImage itemId={row.item_id} side={i ? "back" : "front"}
-          url={i ? row.image_back_url : row.image_front_url} variant="preview" alt={alt} gallery={gallery}/>
-        <figcaption>库存{i ? "背面" : "正面"}</figcaption>
-      </figure>)}
-      {unit && <OrderComparisonImage candidate={unit}/>}
+      {photo("库存正面图", stock, gallery[0].alt, "缺少库存正面图", gallery[0].src)}
+      {photo("库存背面图", back, gallery[1].alt, "缺少库存背面图", gallery[1].src)}
+      {photo("订单卡图", order, "订单对照图", !unit ? "暂无同款候选" : missingOrder ? "缺少订单卡图" : "订单卡图未核实")}
       <div>
         <span>库存 #{row.display_id} · {filters[row.tier]}</span>
         <h3>{row.label}</h3>
-        <p>{row.reason}</p>
+        <p>{unit?.review_reason || row.reason}</p>
       </div>
     </div>
     {unit && <select aria-label="候选订单" value={unit.unit_id} onChange={e => setPreview(e.target.value)}>
@@ -310,6 +373,7 @@ function ReviewDetails({row, selected, locked, skipped, onChoose, onSkip, confli
       <button className="ghost-button" disabled={locked} onClick={onSkip}>{skipped ? "恢复到列表" : "暂时跳过"}</button>
       {issue && <span role="alert">{issue}</span>}
     </div>
-    {unit ? <OrderEvidenceSnapshot candidate={unit}/> : <p>没有可用的卡淘订单，保留待复核。</p>}
+    {unit ? <OrderEvidenceSnapshot candidate={order ? unit : {...unit, image_urls: []}} onImageFailure={onFailure}/>
+      : <p>没有可用的卡淘订单，保留待复核。</p>}
   </section>;
 }
