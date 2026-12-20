@@ -384,9 +384,7 @@ class PurchaseCostService:
                 )
         return {'orders': results}
 
-    async def card(self, conn, owner_id, item_id, lock=False):
-        result = await conn.execute(
-            """SELECT ci.*, p.full_name AS player_name, b.name AS brand_name,
+    CARD_QUERY = """SELECT ci.*, p.full_name AS player_name, b.name AS brand_name,
             cs.season_start,cs.season_end,cs.product_name,cs.set_name,
             cd.card_number,cd.insert_name,cd.parallel_name,cd.is_rookie,cd.is_autograph,cd.is_memorabilia,
             cd.is_patch,cd.print_run,
@@ -402,7 +400,11 @@ class PurchaseCostService:
              ORDER BY sj.imported_at DESC NULLS LAST,sj.created_at DESC LIMIT 1) AS cost_recognition_evidence
             FROM collection_item ci JOIN card_definition cd ON cd.id=ci.card_definition_id
             JOIN card_set cs ON cs.id=cd.card_set_id JOIN brand b ON b.id=cs.brand_id
-            JOIN player p ON p.id=cd.player_id JOIN app_user u ON u.id=ci.owner_id
+            JOIN player p ON p.id=cd.player_id JOIN app_user u ON u.id=ci.owner_id"""
+
+    async def card(self, conn, owner_id, item_id, lock=False):
+        result = await conn.execute(
+            self.CARD_QUERY + """
             WHERE ci.id=%s AND ci.owner_id=%s AND ci.deleted_at IS NULL"""
             + (" FOR UPDATE OF ci" if lock else ""),
             (item_id, owner_id),
@@ -410,6 +412,10 @@ class PurchaseCostService:
         card = await result.fetchone()
         if not card:
             raise NotFoundError("卡片不存在")
+        return self.prepare_card(card)
+
+    @staticmethod
+    def prepare_card(card):
         # A replaced file at the same URL must invalidate a purchase observation.
         settings = get_settings()
         upload_dir = settings.resolved_upload_dir
@@ -423,8 +429,7 @@ class PurchaseCostService:
         from card_platform.domain.recognition_evidence import purchase_identity_view
         return purchase_identity_view(card, card.pop('cost_recognition_evidence', None))
 
-    async def candidates(self, conn, owner_id, item_id, refresh=False, order_scope=None, ignore_field_gate=False):
-        card = await self.card(conn, owner_id, item_id)
+    async def purchase_units(self, conn, owner_id, order_scope=None):
         rows = await conn.execute(
             """SELECT unit.*,o.capture,o.evidence_hash,o.errors,
             a.collection_item_id AS assigned_item,
@@ -444,21 +449,33 @@ class PurchaseCostService:
             raise ConflictError(
                 "可用订单超过本次处理上限，已停止自动录入；未将截断结果判断为唯一同款"
             )
-        knowledge = await load_purchase_cost_knowledge(conn, card)
-        recalled = prepare_purchase_recall(card, knowledge)
-        visual_reviews = await load_purchase_visual_reviews(conn, owner_id, item_id, card)
-        inference_rows = await conn.execute('SELECT fingerprint,decision FROM cardhobby_cost_visual_inference WHERE owner_id=%s AND collection_item_id=%s AND created_at > now()-interval \'7 days\'', (owner_id,item_id))
-        inferences = {row['fingerprint']:row['decision'] for row in await inference_rows.fetchall()}
-        candidates, rejected = [], []
+        return units
+
+    @staticmethod
+    def prepare_lines(owner_id, units):
+        from card_platform.domain.card_identity import normalize_text
+
         archive = PurchaseArchive.configured(get_settings(), owner_id)
+        prepared = {}
         for unit in units:
-            order = unit["capture"]
-            line = next(
-                (line for line in order["lines"] if line["item_id"] == unit["item_id"]), None
-            )
-            if line is None:
-                continue
-            decision = inferences.get(inference_key(card,line,unit['evidence_hash']))
+            key = unit['order_id'], unit['item_id']
+            if key not in prepared:
+                order = unit['capture']
+                line = next((row for row in order['lines'] if row['item_id'] == unit['item_id']), None)
+                if line is None:
+                    continue
+                product = current_product_evidence(
+                    archive, line, paid_receipt=(order.get('paid_total') is not None
+                                                 and order.get('shipping_basis', 'order') == 'order'))
+                prepared[key] = line, normalize_text(line['title']), product
+            yield unit, *prepared[key]
+
+    @staticmethod
+    def score_units(card, item_id, lines, knowledge, visual_reviews, inferences, recalled, refresh=False):
+        candidates, rejected = [], []
+        for unit, line, title, product in lines:
+            order = unit['capture']
+            decision = inferences.get(inference_key(card, line, unit['evidence_hash'])) if inferences else None
             if unit['bundle_index']:
                 match = bundle_match(decision, unit['bundle_index'])
                 if (unit['bundle_evidence'].get('order_hash') != unit['evidence_hash']
@@ -466,10 +483,7 @@ class PurchaseCostService:
                         or not same_bundle_layout(unit['bundle_evidence'], decision)):
                     continue
             else:
-                product = current_product_evidence(
-                    archive, line, paid_receipt=(order.get('paid_total') is not None
-                                                 and order.get('shipping_basis', 'order') == 'order'))
-                if not recalled(line) and not decision and not product:
+                if not decision and not product and not recalled(line, title):
                     continue
                 visual = purchase_visual_evidence(card, line, visual_reviews)
                 match = score_from_product(card, line, knowledge, product, visual_evidence=visual, scorer=score_match)
@@ -498,12 +512,6 @@ class PurchaseCostService:
                 snapshot_images = corroborated_photos(line, match.get("visual_inference") or {})
                 if not snapshot_images or not order.get("fetched_at"):
                     reasons.append("综合匹配缺少订单快照依据")
-                match = {
-                    **match,
-                    "snapshot_at": order.get("fetched_at"),
-                    "order_paid_total": order.get("paid_total"),
-                    "order_shipping": order.get("shipping"),
-                }
             if not unit["bundle_index"] and unit["assigned_child"]:
                 reasons.append("整包已有单卡分摊成本，不能重复分配整包")
             if unit["assigned_item"] and not (refresh and str(unit["assigned_item"]) == str(item_id)):
@@ -527,6 +535,9 @@ class PurchaseCostService:
                     order_id=order["external_order_id"],
                     ordered_at=order["ordered_at"],
                     seller=order["seller"],
+                    snapshot_at=order.get("fetched_at"),
+                    order_paid_total=order.get("paid_total"),
+                    order_shipping=order.get("shipping"),
                     status=order["status"],
                     item_id=unit["item_id"],
                     unit_index=unit["unit_index"],
@@ -549,6 +560,21 @@ class PurchaseCostService:
                     **json_value(match),
                 )
             )
+        return candidates, rejected
+
+    async def candidates(self, conn, owner_id, item_id, refresh=False, order_scope=None, ignore_field_gate=False):
+        card = await self.card(conn, owner_id, item_id)
+        units = await self.purchase_units(conn, owner_id, order_scope)
+        knowledge = await load_purchase_cost_knowledge(conn, card)
+        recalled = prepare_purchase_recall(card, knowledge)
+        visual_reviews = await load_purchase_visual_reviews(conn, owner_id, item_id, card)
+        inference_rows = await conn.execute('SELECT fingerprint,decision FROM cardhobby_cost_visual_inference WHERE owner_id=%s AND collection_item_id=%s AND created_at > now()-interval \'7 days\'', (owner_id,item_id))
+        inferences = {row['fingerprint']:row['decision'] for row in await inference_rows.fetchall()}
+        candidates, rejected = self.score_units(
+            card, item_id, self.prepare_lines(owner_id, units), knowledge, visual_reviews,
+            inferences, recalled, refresh,
+        )
+        archive = PurchaseArchive.configured(get_settings(), owner_id)
         # Missing shipping/physical bundle counts can legitimately produce no
         # allocation units. Keep the raw purchase identity visible as rejected
         # evidence; never invent a zero fee or a confirmable unit for it.
@@ -642,58 +668,69 @@ class PurchaseCostService:
                         and (order_scope is None or c["order_id"] in order_scope)]
             if automatic and (len(eligible) != 1 or candidate not in eligible):
                 raise ConflictError("同款购买记录不唯一或无法核实，未自动录入")
-            purchase = TransactionCreate(
-                transaction_type=TransactionType.BUY,
-                transacted_at=datetime.combine(datetime.fromisoformat(candidate['ordered_at']).date(), time(), ZoneInfo('Asia/Shanghai')),
-                quantity=1, unit_price=Decimal(candidate['card_price']), fee_amount=Decimal(candidate['shipping']),
-                currency='CNY', venue='CardHobby', external_order_id=candidate['order_id'],
-                notes=(f"卡淘商品 {candidate['item_id']}；包内第{candidate['bundle_index']}张/{candidate['bundle_evidence']['card_count']}张；商品价与运费分别按张均摊"
-                       if candidate['bundle_index'] else f"卡淘商品 {candidate['item_id']}；运费按件均分，余分按商品编号/件序分配"),
+            return await self.record_cost(conn, owner_id, item_id, candidate, automatic,
+                                          buys=buys if refresh else (), assigned=assigned)
+
+    async def record_cost(self, conn, owner_id, item_id, candidate, automatic, *, buys=(), assigned=None):
+        """Persist a validated candidate after acquiring the owner and inventory locks."""
+        unit_id, digest = UUID(candidate["unit_id"]), candidate["evidence_hash"]
+        purchase = TransactionCreate(
+            transaction_type=TransactionType.BUY,
+            transacted_at=datetime.combine(datetime.fromisoformat(candidate['ordered_at']).date(), time(), ZoneInfo('Asia/Shanghai')),
+            quantity=1, unit_price=Decimal(candidate['card_price']), fee_amount=Decimal(candidate['shipping']),
+            currency='CNY', venue='CardHobby', external_order_id=candidate['order_id'],
+            notes=(f"卡淘商品 {candidate['item_id']}；包内第{candidate['bundle_index']}张/{candidate['bundle_evidence']['card_count']}张；商品价与运费分别按张均摊"
+                   if candidate['bundle_index'] else f"卡淘商品 {candidate['item_id']}；运费按件均分，余分按商品编号/件序分配"),
+        )
+        if buys:
+            transaction_id = buys[0]['id']
+            if assigned and assigned['transaction_id'] != transaction_id:
+                raise ConflictError('成本来源与买入记录不一致，已保留原记录')
+            await conn.execute(
+                """INSERT INTO cardhobby_cost_refresh_history
+                (owner_id,collection_item_id,transaction_before,assignment_before,evidence_after)
+                SELECT %s,%s,to_jsonb(t),
+                (SELECT to_jsonb(a) FROM cardhobby_cost_assignment a WHERE a.collection_item_id=%s),%s
+                FROM card_transaction t WHERE t.id=%s""",
+                (owner_id, item_id, item_id, Jsonb(candidate), transaction_id),
             )
-            if refresh and buys:
-                transaction_id = buys[0]['id']
-                if assigned and assigned['transaction_id'] != transaction_id:
-                    raise ConflictError('成本来源与买入记录不一致，已保留原记录')
-                await conn.execute(
-                    """INSERT INTO cardhobby_cost_refresh_history
-                    (owner_id,collection_item_id,transaction_before,assignment_before,evidence_after)
-                    SELECT %s,%s,to_jsonb(t),
-                    (SELECT to_jsonb(a) FROM cardhobby_cost_assignment a WHERE a.collection_item_id=%s),%s
-                    FROM card_transaction t WHERE t.id=%s""",
-                    (owner_id, item_id, item_id, Jsonb(candidate), transaction_id),
-                )
-                await conn.execute(
-                    """UPDATE card_transaction SET unit_price=%s,fee_amount=%s,currency='CNY',
-                    fx_rate_to_base=1,venue='CardHobby',external_order_id=%s,transacted_at=%s WHERE id=%s""",
-                    (purchase.unit_price, purchase.fee_amount, purchase.external_order_id, purchase.transacted_at, transaction_id),
-                )
-            else:
-                transaction_id = await PortfolioRepository().add_transaction(
-                    conn, item_id, owner_id, purchase,
-                )
-            result = await conn.execute(
-                """INSERT INTO cardhobby_cost_assignment
-                (owner_id,collection_item_id,unit_id,transaction_id,evidence_hash,card_price,shipping,confidence,evidence,confirmation)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT(collection_item_id) DO UPDATE SET
-                unit_id=EXCLUDED.unit_id,transaction_id=EXCLUDED.transaction_id,evidence_hash=EXCLUDED.evidence_hash,
-                card_price=EXCLUDED.card_price,shipping=EXCLUDED.shipping,confidence=EXCLUDED.confidence,
-                evidence=EXCLUDED.evidence,confirmation=EXCLUDED.confirmation
-                RETURNING id""",
-                (
-                    owner_id,
-                    item_id,
-                    unit_id,
-                    transaction_id,
-                    digest,
-                    Decimal(candidate["card_price"]),
-                    Decimal(candidate["shipping"]),
-                    Decimal(candidate["confidence"]),
-                    Jsonb(candidate),
-                    "automatic" if automatic else "user_confirmed",
-                ),
+            await conn.execute(
+                """UPDATE card_transaction SET unit_price=%s,fee_amount=%s,currency='CNY',
+                fx_rate_to_base=1,venue='CardHobby',external_order_id=%s,transacted_at=%s WHERE id=%s""",
+                (purchase.unit_price, purchase.fee_amount, purchase.external_order_id, purchase.transacted_at, transaction_id),
             )
-            return {'status': "recorded", 'id': str((await result.fetchone())["id"])}
+        else:
+            transaction_id = await PortfolioRepository().add_transaction(
+                conn, item_id, owner_id, purchase,
+            )
+        result = await conn.execute(
+            """INSERT INTO cardhobby_cost_assignment
+            (owner_id,collection_item_id,unit_id,transaction_id,evidence_hash,card_price,shipping,confidence,evidence,confirmation)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT(collection_item_id) DO UPDATE SET
+            unit_id=EXCLUDED.unit_id,transaction_id=EXCLUDED.transaction_id,evidence_hash=EXCLUDED.evidence_hash,
+            card_price=EXCLUDED.card_price,shipping=EXCLUDED.shipping,confidence=EXCLUDED.confidence,
+            evidence=EXCLUDED.evidence,confirmation=EXCLUDED.confirmation
+            WHERE cardhobby_cost_assignment.id=%s
+            RETURNING id""",
+            (
+                owner_id,
+                item_id,
+                unit_id,
+                transaction_id,
+                digest,
+                Decimal(candidate["card_price"]),
+                Decimal(candidate["shipping"]),
+                Decimal(candidate["confidence"]),
+                Jsonb(candidate),
+                "automatic" if automatic else "user_confirmed",
+                assigned["id"] if assigned else None,
+            ),
+        )
+        saved = await result.fetchone()
+        if not saved:
+            raise ConflictError("此卡已经有成本来源，未覆盖原记录")
+        return {'status': "recorded", 'id': str(saved["id"])}
 
     async def audit(self, conn, owner_id, item_id):
         await self.card(conn, owner_id, item_id)

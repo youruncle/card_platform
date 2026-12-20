@@ -260,6 +260,9 @@ export function PurchaseCostPanel({ itemId, onClose, onRecorded, initialResult, 
   </section></div>;
 }
 function matchLabel(candidate: CostCandidate) {
+  if (candidate.review_tier === "review" && candidate.match_method === "exact") {
+    return candidate.inventory_label ? "人工确认" : "候选订单";
+  }
   if (candidate.match_basis === "corroborated") return "综合匹配";
   switch (candidate.match_method) {
     case "image_title_correction": return "图片核验纠正卖家标题（请核对）";
@@ -282,14 +285,26 @@ function OrderLink({candidate}: {candidate: CostCandidate}) {
   return <a href={candidate.source_url} target="_blank" rel="noreferrer">查看来源订单</a>;
 }
 
-function SnapshotImage({url}: {url: string}) {
+function SnapshotImage({url, alt = "订单商品快照"}: {url: string; alt?: string}) {
   const [failed, setFailed] = useState(false);
   if (failed) return <p role="status">商品图片加载失败，已保留订单信息。</p>;
   return <a href={url} target="_blank" rel="noreferrer">
-    <img src={url} alt="订单商品快照" referrerPolicy="no-referrer" onError={() => setFailed(true)}
+    <img src={url} alt={alt} referrerPolicy="no-referrer" onError={() => setFailed(true)}
       style={{maxWidth:"min(200px, 100%)",maxHeight:280,objectFit:"contain"}}/>
   </a>;
 }
+
+export function OrderComparisonImage({candidate}: {candidate: CostCandidate}) {
+  const image = candidate.image_urls.find(validImage);
+  return image ? <figure><SnapshotImage key={image} url={image} alt="订单对照图"/><figcaption>卡淘订单</figcaption></figure> : null;
+}
+
+const allocationLabels = {
+  interchangeable: "同款多件，按分配到的单件实付价入账",
+  unique: "唯一高置信候选",
+  global: "全库分配",
+  manual: "人工选择",
+};
 
 export function OrderEvidenceSnapshot({candidate}: {candidate:CostCandidate}) {
   const warnings = [...new Set([...(candidate.inference_warnings ?? []), ...(candidate.missing ?? [])])];
@@ -298,13 +313,23 @@ export function OrderEvidenceSnapshot({candidate}: {candidate:CostCandidate}) {
   const product = candidate.item_url && /^https:\/\/(?:www\.)?cardhobby\.com\.cn\/market\/item\/\d{1,40}\/?$/i.test(candidate.item_url);
   return <section className="cost-order-snapshot">
     <strong>{candidate.title}</strong>
+    {candidate.inventory_label && <p>录入时库存 · {candidate.inventory_label}</p>}
     <p>{candidate.ordered_at} · {candidate.seller} · {candidate.status}</p>
-    <p>订单 {candidate.order_id} · 商品 {candidate.item_id}</p>
+    <p>订单 {candidate.order_id} · 商品 {candidate.item_id}
+      {candidate.review_tier && ` · 第 ${candidate.unit_index + 1} 件`}</p>
     <p>本卡 · 卡价 ¥{candidate.card_price} + 分摊运费 ¥{candidate.shipping} = 总成本 ¥{candidate.total_cost}</p>
     {candidate.order_paid_total != null && <p>整单实付 ¥{candidate.order_paid_total}{candidate.order_shipping != null && ` · 整单运费 ¥${candidate.order_shipping}`}</p>}
     {captured && Number.isFinite(captured.getTime()) && <p>快照时间 {captured.toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false})}（北京时间）</p>}
     {candidate.shipping_basis === "owner_default" && <p role="note">到付运费按账户默认金额及实物卡张数均摊，实际到付金额尚未核实。</p>}
-    <p>{matchLabel(candidate)} · 匹配置信度 {Math.round(Number(candidate.confidence)*100)}%</p>
+    <p>{matchLabel(candidate)} · {candidate.review_tier ? "匹配评分" : "匹配置信度"} {Math.round(Number(candidate.confidence)*100)}{candidate.review_tier ? " 分" : "%"}</p>
+    {candidate.review_tier && <p className="cost-allocation">
+      <strong>{candidate.review_tier === "high" ? "高置信" : candidate.inventory_label ? "已人工复核" : "需复核"}</strong>
+      {candidate.allocation_method && ` · ${allocationLabels[candidate.allocation_method]}`}
+      {!!candidate.competitors && ` · 另有 ${candidate.competitors} 张库存卡共享此候选`}
+    </p>}
+    {candidate.review_reason && <p>分级依据 · {candidate.review_reason}</p>}
+    {candidate.suggested_unit_id && candidate.suggested_unit_id !== candidate.unit_id &&
+      <p>录入时人工改选了其他订单件。</p>}
     {candidate.reasons.length > 0 && <p>匹配依据 · {candidate.reasons.join("、")}</p>}
     {candidate.visual_inference?.verdict === "uncertain" && <p>仅凭图片无法确定同款，匹配结果还参考了其他订单证据。</p>}
     {warnings.length > 0 && <p role="note">待核对 · {warnings.join("、")}</p>}

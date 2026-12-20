@@ -9,7 +9,7 @@
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "test:dashboard-refresh": "node --import tsx --test tests/dashboard-refresh.test.cjs",
-    "test:purchase-cost": "node --import tsx --test tests/purchase-cost.test.cjs tests/purchase-cost-background.test.cjs tests/purchase-cost-values.test.cjs"
+    "test:purchase-cost": "node --import tsx --test tests/purchase-cost.test.cjs tests/purchase-cost-background.test.cjs tests/purchase-cost-values.test.cjs tests/purchase-cost-review.test.cjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

@@ -38,6 +38,20 @@ def _pure_score(card, line, knowledge, scorer, visual_evidence=None):
     return result
 
 
+def product_recall_fields(product):
+    from card_platform.purchase_cost_images import printed_key
+    if not product or not product['observations'].get('single_card'):
+        return '', set()
+    roles = {p['index']: p['role'] for p in product['observations'].get('photos', [])}
+    fields = [f for f in product['observations'].get('fields', [])
+              if f.get('origin') == 'printed' and roles.get(f.get('photo')) in {'front', 'back', 'detail'}]
+    text = ' '.join(f['value'] for kind in ('season','brand','product','insert','player','card_number')
+                    for f in fields if f['kind'] == kind)
+    numbers = {printed_key('card_number', f['value']) for f in fields if f['kind'] == 'card_number'
+               and not re.search(r'\d+\s*/\s*\d+', f['value'])}
+    return text, numbers
+
+
 def score_from_product(card, line, knowledge, product=None, *, visual_evidence=None, scorer=None):
     from card_platform.purchase_cost import score_match as default_score
     score_match = scorer or default_score
@@ -45,17 +59,11 @@ def score_from_product(card, line, knowledge, product=None, *, visual_evidence=N
     if base['automatic'] or not product or not product['observations'].get('single_card'):
         return base
     from card_platform.purchase_cost_images import printed_key, small_card_number_typo
-    roles = {p['index']: p['role'] for p in product['observations'].get('photos', [])}
-    fields = [f for f in product['observations'].get('fields', [])
-              if f.get('origin') == 'printed' and roles.get(f.get('photo')) in {'front', 'back', 'detail'}]
-    text = ' '.join(f['value'] for kind in ('season','brand','product','insert','player','card_number')
-                    for f in fields if f['kind'] == kind)
+    text, numbers = product_recall_fields(product)
     discovery = _pure_score(card, {**line, 'title':text}, knowledge, score_match)
     core = [r for r in discovery['reasons'] if r in {'产品一致','Insert 一致'}]
     from card_platform.domain.card_identity import CardIdentityResolver
     number = CardIdentityResolver().resolve(card).card_number
-    numbers = {printed_key('card_number', f['value']) for f in fields if f['kind'] == 'card_number'
-               and not re.search(r'\d+\s*/\s*\d+', f['value'])}
     subject = ('球员姓名或知识库别名一致' in base['reasons']
                or '球员姓名或知识库别名一致' in discovery['reasons'])
     number_match = bool(number) and numbers == {printed_key('card_number', str(number))}

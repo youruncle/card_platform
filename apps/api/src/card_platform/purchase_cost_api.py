@@ -3,7 +3,7 @@ from decimal import Decimal
 from fastapi.encoders import jsonable_encoder
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from psycopg import AsyncConnection
 from pydantic import Field, StrictBool
 
@@ -11,6 +11,7 @@ from card_platform.api import get_connection, translate_domain_error
 from card_platform.auth import AuthenticatedUser, current_user
 from card_platform.purchase_cost import StrictModel, OrderCapture
 from card_platform.purchase_cost_service import PurchaseCostService
+from card_platform.purchase_cost_review import commit_review, review
 from card_platform.repository import ConflictError, NotFoundError
 
 router = APIRouter(prefix="/v1/purchase-cost", dependencies=[Depends(current_user)])
@@ -84,6 +85,22 @@ class ConfirmRequest(StrictModel):
     refresh: StrictBool = False
 
 
+class ReviewSelection(StrictModel):
+    item_id: UUID
+    unit_id: UUID
+    evidence_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class ReviewBatch(StrictModel):
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    selections: list[ReviewSelection] = Field(min_length=1, max_length=50)
+
+
+class AutomaticReview(StrictModel):
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+    limit: int = Field(default=50, strict=True, ge=1, le=50)
+
+
 class JobRequest(StrictModel):
     target: int = Field(ge=1, le=500)
     scan_limit: int = Field(default=1000, ge=1, le=2000)
@@ -106,6 +123,32 @@ async def domain(call):
         return jsonable_encoder(await call, custom_encoder={Decimal: str})
     except (ConflictError, NotFoundError) as error:
         raise translate_domain_error(error) from error
+
+
+@router.get("/review")
+async def cost_review(
+    response: Response, user: AuthenticatedUser = Depends(current_user),
+    conn: AsyncConnection = Depends(get_connection),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return await domain(review(conn, user.id, service))
+
+
+@router.post("/review/confirm")
+async def confirm_review(
+    payload: ReviewBatch, user: AuthenticatedUser = Depends(current_user),
+    conn: AsyncConnection = Depends(get_connection),
+):
+    return await domain(commit_review(conn, user.id, service, payload.revision,
+                                      selections=payload.selections))
+
+
+@router.post("/review/auto")
+async def auto_review(
+    payload: AutomaticReview, user: AuthenticatedUser = Depends(current_user),
+    conn: AsyncConnection = Depends(get_connection),
+):
+    return await domain(commit_review(conn, user.id, service, payload.revision, limit=payload.limit))
 
 
 @router.post("/sync")

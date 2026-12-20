@@ -292,13 +292,19 @@ def prepare_purchase_recall(card: dict, knowledge: KnowledgeResolver):
     names = [identity.player_name, *player_roster_components(identity.player_name)]
     aliases = tuple(dict.fromkeys(a for name in names for a in purchase_player_aliases(name, knowledge)))
 
-    def recalled(line):
-        title = normalize_text(line["title"])
-        images = set(line.get("image_urls", []))
+    phrases = [re.escape(text) for alias in aliases if (text := normalize_text(alias))]
+    pattern = re.compile(r"(?<![a-z0-9])(?:" + "|".join(phrases) + r")(?![a-z0-9])") if phrases else None
+    source_ids = {item for url in re.findall(r"https://[^\s<>\"'()，。；）]+", card.get("notes") or "", re.I)
+                  if (item := _source_item_id(url))}
+    photos = {card.get(key) for key in ("image_front_url", "image_back_url")} - {None, ""}
+
+    def recalled(line, title=None):
+        if title is None:
+            title = normalize_text(line["title"])
         return (
-            any(_phrase_in_title(alias, title) for alias in aliases)
-            or _same_source_item(card, line)
-            or any(card.get(key) in images for key in ("image_front_url", "image_back_url"))
+            bool(pattern and pattern.search(title))
+            or bool(source_ids and _source_item_id(line.get("item_url") or "") in source_ids)
+            or not photos.isdisjoint(line.get("image_urls", []))
         )
 
     return recalled

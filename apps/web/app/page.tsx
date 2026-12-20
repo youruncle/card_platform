@@ -27,6 +27,7 @@ import {
   Camera,
   ChevronRight,
   CircleDollarSign,
+  ClipboardCheck,
   Download,
   LayoutDashboard,
   Library,
@@ -140,6 +141,7 @@ import {
 const CapturePanel = deferredPanel(() => dynamic(() => import("../components/capture-panel").then(module => module.CapturePanel), { loading: DeferredPanelLoading }));
 const FlatbedBatchPanel = deferredPanel(() => dynamic(() => import("../components/flatbed-batch-panel").then(module => module.FlatbedBatchPanel), { loading: DeferredPanelLoading }));
 const PurchaseCostPanel = deferredPanel(() => dynamic(() => import("../components/purchase-cost-panel").then(module => module.PurchaseCostPanel), { loading: DeferredPanelLoading }));
+const PurchaseCostReview = deferredPanel(() => dynamic(() => import("../components/purchase-cost-review").then(module => module.PurchaseCostReview), { loading: DeferredPanelLoading }));
 const PurchaseCostAudit = deferredPanel(() => dynamic(() => import("../components/purchase-cost-panel").then(module => module.PurchaseCostAudit), { loading: DeferredPanelLoading }));
 const PurchaseCostEvidenceModal = deferredPanel(() => dynamic(() => import("../components/purchase-cost-panel").then(module => module.PurchaseCostEvidenceModal), { loading: DeferredPanelLoading }));
 
@@ -354,7 +356,7 @@ export default function Dashboard() {
   const [showAccount, setShowAccount] = useState(false);
   const [authSessions, setAuthSessions] = useState<AuthSession[]>([]);
   const [showAddCard, setShowAddCard] = useState(false);
-  const [costPanel, setCostPanel] = useState<{itemId?: string} | null>(null);
+  const [costPanel, setCostPanel] = useState<{itemId?: string; review?: boolean} | null>(null);
   const [costEvidenceItemId, setCostEvidenceItemId] = useState<string | null>(null);
   const [auctionItemId, setAuctionItemId] = useState<string | null>(null);
   useEffect(() => setAuctionItemId(null), [ownerId]);
@@ -1865,7 +1867,12 @@ export default function Dashboard() {
               </a>
             </>
           )}
-          <button className="nav-item" type="button" onClick={() => setCostPanel({})}>批量获取成本</button>
+          <button className="nav-item" type="button" onClick={() => setCostPanel({})}>
+            <CircleDollarSign size={18} /> 批量获取成本
+          </button>
+          <button className="nav-item" type="button" onClick={() => {setSidebarOpen(false); setCostPanel({review:true});}}>
+            <ClipboardCheck size={18} /> 批量复核成本
+          </button>
           <button className="nav-item" type="button" onClick={() => void openTrash()}>
             <Trash2 size={18} /> 回收站
           </button>
@@ -2738,7 +2745,14 @@ export default function Dashboard() {
       )}
       {auctionItemId && <AuctionDraftPanel key={`${ownerId}:${auctionItemId}`} itemId={auctionItemId} onClose={() => setAuctionItemId(null)} />}
       {costEvidenceItemId && <PurchaseCostEvidenceModal key={costEvidenceItemId} itemId={costEvidenceItemId} onClose={()=>setCostEvidenceItemId(null)}/>}
-      {costPanel && <PurchaseCostPanel
+      {costPanel?.review ? <PurchaseCostReview
+        key={ownerId}
+        onClose={() => setCostPanel(null)}
+        onRecorded={itemIds => {
+          itemIds.forEach(clearCostLookup);
+          setCostRefreshVersion(version => version + 1);
+        }}
+      /> : costPanel && <PurchaseCostPanel
         key={costPanel.itemId ?? "batch"}
         itemId={costPanel.itemId}
         initialResult={costPanel.itemId ? costLookups[costPanel.itemId]?.result : undefined}
